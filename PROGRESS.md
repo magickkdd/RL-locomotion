@@ -10,7 +10,7 @@
 | M0 | 1 | Miniforge + env + Go2 资产 + 力矩链路 | import 通过；MJCF 1000 步不发散；**PD 站立 5 s 且稳定段（t≥1 s）roll/pitch<15°、四足接触力>1 N** | — （闸门本身即最低要求） | ✅ 通过 | `logs/setup.log` RESULT=main；`logs/pd_stand.csv` |
 | M1 | 1–5 | Pinocchio 封装、手写 RNEA、QP 力分配 | FK 绝对误差<1e-9 m；RNEA 相对<1e-8；M 相对<1e-8；ABA 往返<1e-9；力分配满足摩擦锥 | — | ✅ 通过 | `pytest` 19 passed；`scripts/01_dynamics_check.py` |
 | M2 | 6–7 | SRBD/LIPM/DCM + 线性化与 20 ms 离散化 | A/B 解析 vs 中心差分 <1e-5；0.5 s 开环 pos<5 cm、att<5° | 超标且不可归因→停下；可归因→记未达标进 M3 | ✅ 模型通过 / ⚠️ 50 Hz 姿态未达标（可归因） | `pytest` 29 passed；`logs/m2_run.txt`、`logs/srbd_validation.csv` |
-| M3 | 8–9.5 | WBC QP + MuJoCo 力矩闭环 | 站立 30 s，CoM 误差<2 cm，τ 不超限 | 站立 10 s，CoM 误差<5 cm | ⬜ | — |
+| M3 | 8–9.5 | WBC QP（q̈,τ,λ）+ MuJoCo 力矩闭环 | 稳定段 CoM<2 cm、\|roll,pitch\|<3°、τ 不超 ctrlrange | 站立 10 s、CoM<5 cm | ✅ 通过 | `pytest` 38 passed；`logs/stand_metrics.csv`、`logs/stand_wbc.png` |
 | M4 | 10–12 | SRBD 凸 MPC + 步态 FSM + controller | 平地 trot 1 m/s 持续 30 s | 0.3 m/s 持续 10 s | ⬜ | — |
 | M5 | 12.5–14 | MJX 训练 + ONNX 导出 + 推理闭环 + 实时化 | 256 env 跑通 训练→导出→推理；对齐误差<1e-4 | 4 GB 卡不可行→CPU PPO，标注「小规模验证」 | ⬜ | — |
 | M6 | 14 | 报告 + 演示 + 自评矩阵 | 他人按 README 三条命令复现 | — | ⬜ | — |
@@ -59,6 +59,23 @@ A/B 解析 vs 中心差分（eps=1e-6）：A 绝对 9.7e-10、B 2.7e-9；有量�
 
 **结论**：模型与离散实现均验证通过；50 Hz 开环姿态预测不达标且已归因，不追加轮次（按纪律记「未达标」），M4 设计 MPC 时需要 200 Hz 预测步长或延迟补偿。
 
+## M3 证据（2026-11-30）
+
+固定站姿（PD 稳态 3 s 后记录，全程不变）：CoM = (-0.0345, 0, 0.2269) m，base z = 0.2472 m，
+腿关节 [−0.43, 49.26, −110.61]° ×2（前），[−0.55, 50.16, −112.89]° ×2（后）。
+
+闭环（仿真步 1 ms，WBC 500 Hz，稳定段 t≥2 s）：
+
+| 运行 | CoM max | tilt max | τ 峰值 | QP mean/p99/max | 不可行 | >2ms |
+|---|---|---|---|---|---|---|
+| Step1 WBC 站立 | **0.08 cm** | 1.18° | 7.9 N·m | 0.264 / 0.355 / 1.017 ms | 0 | 0 |
+| Step2 WBC + 20 N×0.15 s | 0.37 cm | 1.18° | 8.3 N·m | 0.269 / 0.393 / 0.889 ms | 0 | 0 |
+| Step2 纯 PD 对照 | 0.56 cm | 2.10° | 8.5 N·m | — | — | — |
+
+模型一致性：h 的重力项 149.17 N（MJCF 质量），静止时 λz 合计 149.17 N；M 的关节对角含 armature 0.01；
+新增阻尼 2.0 N·m·s/rad 并入 h（等价折进 kd，不重复计入）。
+
 ## 下一步
 
-M3：WBC QP（决策变量 q̈, τ, λ）+ MuJoCo 力矩闭环，站立 30 s / CoM<2 cm。
+M4：SRBD 凸 MPC + 步态 FSM + controller，目标平地 trot 1 m/s 持续 30 s（降级 0.3 m/s 10 s）。
+注意 M2 的结论：50 Hz 开环预测在姿态上不可靠（p99 采样率效应 14.7°），MPC 需要 200 Hz 预测步长或延迟补偿。

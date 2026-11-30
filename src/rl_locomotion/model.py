@@ -46,6 +46,19 @@ class Go2Model:
         self._vadr = np.array([self.model.joints[self._jidx[n]].idx_v for n in LEG_JOINTS])
         self._fid = {n: self.model.getFrameId(n) for n in FOOT_FRAMES}
 
+    # ---- 索引与命名（顺序统一为 LEG_JOINTS = FR,FL,RR,RL × hip,thigh,calf）----
+    @property
+    def leg_joint_names(self) -> tuple[str, ...]:
+        return LEG_JOINTS
+
+    @property
+    def leg_q_indices(self) -> np.ndarray:
+        return self._qadr.copy()
+
+    @property
+    def leg_v_indices(self) -> np.ndarray:
+        return self._vadr.copy()
+
     # ---- 基本的量 --------------------------------------------------------
     @property
     def mass(self) -> float:

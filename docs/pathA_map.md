@@ -9,7 +9,7 @@
 | 足式/50 空间向量与浮动基座动力学 | 2–4 | Plücker 坐标、RNEA/CRBA/ABA 的 O(n) 递推、质心动力学 | `src/rl_locomotion/spatial.py` + `dynamics_scratch.py` → **M1** | 手写 RNEA vs `pin.rnea` 相对 <1e-8；用 RNEA 列构造 M vs `pin.crba` <1e-8 |
 | 足式/60 QP/NLP 建模 | 4–5 | QP 标准形、KKT、稀疏/热启动、求解器选型 | `src/rl_locomotion/qp.py`（摩擦锥线性化 + 12 变量力分配，OSQP）→ **M1** | 力旋量残差（相对）≤1e-6；锥违反 ≤1e-6；记录耗时 |
 | 足式/70 腿足简化模型理论 | 6–7 | LIPM/DCM/ZMP/SRBD/SLIP、线性化与离散化 | `src/rl_locomotion/simplified.py` → **M2** | A/B 差分 <1e-5；0.5 s 开环 pos<5 cm/att<5°（50 Hz 姿态未达标，已归因） |
-| 足式/90 WBC 分层优化与 TSID | 8–9.5 | WBC QP：(q̈, τ, λ)、动力学等式、摩擦锥、优先级 | `src/rl_locomotion/wbc.py` + `sim.py` → **M3** | 站立 30 s、CoM<2 cm、τ 不超限（降级：10 s/5 cm） |
+| 足式/90 WBC 分层优化与 TSID | 8–9.5 | WBC QP：(q̈, τ, λ)、动力学等式、硬接触、摩擦锥 | `src/rl_locomotion/wbc.py` + `scripts/03_stand_wbc.py` → **M3** | 站立 30 s、CoM max 0.08 cm、tilt 1.18°、τ≤7.9 N·m、QP p99 0.36 ms |
 | 足式/110 OCS2 完整栈与双线程 MPC | 10–12 | SQP-RTI、HPIPM、双线程 policy 插值、代价设计 | `src/rl_locomotion/mpc.py` + `gait.py` + `controller.py` → **M4**；OCS2 部分见下 | 平地 trot 1 m/s 持续 30 s（降级：0.3 m/s 10 s） |
 | 足式/190 腿足 RL 训练栈 | 12.5–13.5 | PPO、观测/动作空间、reward 分项、域随机化 | `src/rl_locomotion/rl/` → **M5** | 256 env 跑通训练→导出→推理；C++/Python 逐项对齐 <1e-4 |
 | 足式/240 legged_control 精读 | 13.5–14 | MPC→WBC→硬件的数据流、FSM、实时安全 | `docs/notes/legged_control.md` + `cpp/` → **M5/M6** | 代码结构笔记 + 与自研栈的逐模块对照表 |

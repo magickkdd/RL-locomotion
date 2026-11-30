@@ -13,7 +13,7 @@
 | M0 | 环境 + Go2 资产 + 力矩链路验证 | ✅ 完成 | `logs/setup.log`、`scripts/00_pd_stand.py` RESULT=PASS |
 | M1 | Pinocchio 封装 / 手写 RNEA / QP 力分配 | ✅ 完成 | `pytest` 19 passed、`scripts/01_dynamics_check.py` PASS |
 | M2 | SRBD + LIPM/DCM、线性化与 20 ms 离散化 | ✅ 模型通过 / ⚠️ 50 Hz 姿态未达标（可归因） | `pytest` 29 passed、`scripts/02_srbd_validate.py`、`logs/srbd_validation.csv` |
-| M3 | WBC + 站立 30 s | ⬜ 待开始 | — |
+| M3 | WBC QP + 站立 30 s + 扰动恢复 | ✅ 完成 | `pytest` 38 passed、`scripts/03_stand_wbc.py`、`logs/stand_metrics.csv` |
 | M4 | 凸 MPC + 步态 FSM + trot | ⬜ 待开始 | — |
 | M5 | RL 训练/导出/推理 + C++ 部署 | ⬜ 待开始 | — |
 | M6 | 报告 / 演示 / 复盘 | ⬜ 待开始 | — |
@@ -35,6 +35,7 @@ python scripts/00_pd_stand.py --duration 5          # 可用 KP/KD/STAND_Q 环�
 python -m pytest -q
 python scripts/01_dynamics_check.py
 python scripts/02_srbd_validate.py        # M2：0.5 s 开环 SRBD vs MuJoCo
+python scripts/03_stand_wbc.py            # M3：WBC 站立 30 s + 扰动 vs 纯 PD
 ```
 
 `--duration` 走 CLI；`kp / kd / 目标关节角` 走环境变量 `KP / KD / STAND_Q`（每轮只改一个变量）。
