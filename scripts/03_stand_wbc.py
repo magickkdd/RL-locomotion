@@ -53,6 +53,7 @@ class StandSim:
 
         jids = [mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, n) for n in LEG]
         self.qadr = np.array([self.model.jnt_qposadr[j] for j in jids])
+        self.vadr = np.array([self.model.jnt_dofadr[j] for j in jids])
         trn = np.asarray(self.model.actuator_trnid)[:, 0]
         self.aidx = np.array([int(np.where(trn == j)[0][0]) for j in jids])   # τ(LEG 顺序) -> 执行器
         self.base = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "base")
@@ -62,16 +63,26 @@ class StandSim:
 
     # --- 状态 -------------------------------------------------------------
     def pin_state(self) -> tuple[np.ndarray, np.ndarray]:
+        """按名字重排，不依赖两边关节顺序碰巧一致。"""
         d = self.data
-        q = np.array(d.qpos, dtype=float)
-        q[3:7] = d.qpos[[4, 5, 6, 3]]            # MuJoCo(w,x,y,z) -> Pinocchio(x,y,z,w)
+        q = np.zeros(self.robot.nq)
+        q[:3] = d.qpos[:3]
+        q[3:7] = d.qpos[[4, 5, 6, 3]]                       # MuJoCo(w,x,y,z) -> Pinocchio(x,y,z,w)
+        q[self.robot.leg_q_indices] = d.qpos[self.qadr]      # 按 LEG 顺序放回
         R = np.array(d.xmat[self.base]).reshape(3, 3)
-        v = np.array(d.qvel, dtype=float)
-        v[:3] = R.T @ d.qvel[:3]                 # 线速度：世界 -> 本体
-        return q, v                              # 角速度两者都是本体系
+        v = np.zeros(self.robot.nv)
+        v[:3] = R.T @ d.qvel[:3]                            # 线速度：世界 -> 本体
+        v[3:6] = d.qvel[3:6]                                # 角速度：两边都是本体系
+        v[self.robot.leg_v_indices] = d.qvel[self.vadr]
+        return q, v
 
     def com(self) -> np.ndarray:
         return sum(self.masses[b] * self.data.xipos[b] for b in range(1, self.model.nbody)) / self.mass
+
+    def com_vel_world(self) -> np.ndarray:
+        """整机 CoM 速度（世界系；cvel 后三行是线速度）。"""
+        return sum(self.masses[b] * self.data.cvel[b][3:6]
+                   for b in range(1, self.model.nbody)) / self.mass
 
     def rpy(self) -> np.ndarray:
         R = np.array(self.data.xmat[self.base]).reshape(3, 3)

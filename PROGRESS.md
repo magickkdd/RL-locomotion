@@ -11,7 +11,7 @@
 | M1 | 1–5 | Pinocchio 封装、手写 RNEA、QP 力分配 | FK 绝对误差<1e-9 m；RNEA 相对<1e-8；M 相对<1e-8；ABA 往返<1e-9；力分配满足摩擦锥 | — | ✅ 通过 | `pytest` 19 passed；`scripts/01_dynamics_check.py` |
 | M2 | 6–7 | SRBD/LIPM/DCM + 线性化与 20 ms 离散化 | A/B 解析 vs 中心差分 <1e-5；0.5 s 开环 pos<5 cm、att<5° | 超标且不可归因→停下；可归因→记未达标进 M3 | ✅ 模型通过 / ⚠️ 50 Hz 姿态未达标（可归因） | `pytest` 29 passed；`logs/m2_run.txt`、`logs/srbd_validation.csv` |
 | M3 | 8–9.5 | WBC QP（q̈,τ,λ）+ MuJoCo 力矩闭环 | 稳定段 CoM<2 cm、\|roll,pitch\|<3°、τ 不超 ctrlrange | 站立 10 s、CoM<5 cm | ✅ 通过 | `pytest` 38 passed；`logs/stand_metrics.csv`、`logs/stand_wbc.png` |
-| M4 | 10–12 | SRBD 凸 MPC + 步态 FSM + controller | 平地 trot 1 m/s 持续 30 s | 0.3 m/s 持续 10 s | ⬜ | — |
+| M4 | 10–12 | SRBD 凸 MPC + 步态 FSM + controller | 平地 trot 1 m/s 持续 30 s | 0.3 m/s 持续 10 s | ❌ 未通过（Step1 4.5 s 后滚转发散；Step2 足端跟不上） | `pytest` 51 passed；`logs/trot_metrics.csv`、`logs/trot_series.csv` |
 | M5 | 12.5–14 | MJX 训练 + ONNX 导出 + 推理闭环 + 实时化 | 256 env 跑通 训练→导出→推理；对齐误差<1e-4 | 4 GB 卡不可行→CPU PPO，标注「小规模验证」 | ⬜ | — |
 | M6 | 14 | 报告 + 演示 + 自评矩阵 | 他人按 README 三条命令复现 | — | ⬜ | — |
 
@@ -75,7 +75,25 @@ A/B 解析 vs 中心差分（eps=1e-6）：A 绝对 9.7e-10、B 2.7e-9；有量�
 模型一致性：h 的重力项 149.17 N（MJCF 质量），静止时 λz 合计 149.17 N；M 的关节对角含 armature 0.01；
 新增阻尼 2.0 N·m·s/rad 并入 h（等价折进 kd，不重复计入）。
 
+## M4 证据（未通过，2026-11-30）
+
+链路已打通：gait(FSM) → MPC(50 Hz, SRBD 线性, N=60, dt=10 ms) → WBC(500 Hz, 支撑腿硬接触 + 摆动腿笛卡尔 PD) → τ。
+
+| 运行 | z_min | tilt | v_mean | MPC mean/p99 | WBC p99 | 结果 |
+|---|---|---|---|---|---|---|
+| Step1 原地 5 s | 0.253 | 7.5° | 0.04 | 3.0/4.5 ms | 0.55 ms | 站住 |
+| Step1 原地 20 s | **0.079** | 31.1° | 0.01 | 3.9/11.2 ms（摔后 max 369） | 1.26 ms | **4.5 s 后滚转发散** |
+| Step2 1 m/s 30 s | 0.078 | 51.8° | 0.01 | 55/475 ms（摔后） | 1.30 ms | **摔** |
+
+已修的关键缺陷：WBC 力矩界写到了 λ 块（λ 被误限 45.43，双足支撑必然下沉）；MPC 力变量归一化后漏乘 `F_scale`（模型等效自由落体）；接触雅可比未平移到足底球心（球形足滚动 → 支撑足 1 cm/s 漂移）；Raibert 落足点漏算摆动期机身前移 `v·T_sw`。
+
+未解决的失败模式：
+1. **原地 trot 约 10 个周期后滚转发散**（roll 从 ±1° 涨到 −27°）。已排除接触力饱和与 QP 不可行（0 步不可行），倾向横向落足/支撑相横向力矩不足，但未最终归因。
+2. **1 m/s 时摆动足跟不上**：trot duty=0.55 下足端地速必须是 v/(1−duty)≈2.2 m/s，五次多项式加速度峰值 ~70 m/s²，软任务（w_swing=10）跟踪不足，足相对 CoM 退到 −0.5 m（腿长 0.2 m）拖地。
+
+按停止条件停在这里，不继续调增益硬顶。
+
 ## 下一步
 
-M4：SRBD 凸 MPC + 步态 FSM + controller，目标平地 trot 1 m/s 持续 30 s（降级 0.3 m/s 10 s）。
+M4 收尾：给 MPC 加力变化率约束、把摆动腿改成关节空间 PD + IK（或提高 WBC 摆动任务优先级），并检查 trot 的横向落足；之后再进 Step 2。M5 暂不开始。
 注意 M2 的结论：50 Hz 开环预测在姿态上不可靠（p99 采样率效应 14.7°），MPC 需要 200 Hz 预测步长或延迟补偿。

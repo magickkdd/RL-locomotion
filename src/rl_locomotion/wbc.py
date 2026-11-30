@@ -27,6 +27,7 @@ import numpy as np
 import pinocchio as pin
 
 from .model import SIDES, Go2Model
+from .simplified import FOOT_RADIUS
 from .qp import friction_cone_rows
 from .spatial import skew
 
@@ -40,7 +41,7 @@ Array = np.ndarray
 class WbcConfig:
     mu: float = 0.6               # 摩擦系数（MJCF 足端 0.8，这里保守取 0.6）
     lam_min: float = 1.0          # 单足最小法向力 [N]
-    w_com: float = 10.0
+    w_com: float = 50.0            # CoM 任务必须压过摆动腿任务（否则机身被抬腿反作用带飞）
     w_ori: float = 10.0
     w_post: float = 0.1
     reg_lam: float = 1e-5
@@ -51,6 +52,10 @@ class WbcConfig:
     kd_ori: float = 20.0
     kp_post: float = 100.0
     kd_post: float = 20.0
+    w_force: float = 1e-2          # λ 跟踪 MPC 力参考
+    w_swing: float = 10.0          # 摆动腿笛卡尔 PD（1 m/s 时仍跟不上，见 journal/M4 结论）
+    kp_swing: float = 150.0        # 笛卡尔刚度 [1/s^2]
+    kd_swing: float = 20.0
     eps: float = 1e-5             # OSQP 精度：1e-5 时残差 ~1e-4，够 WBC 用
     max_iter: int = 4000
     polish: bool = False
@@ -151,14 +156,25 @@ class Wbc:
     def com_jacobian(self, q: Array) -> Array:
         return np.array(pin.jacobianCenterOfMass(self.model, self.data, q), dtype=float)
 
-    def contact_jacobians(self, q: Array) -> Array:
-        """四足 3x18 线速度雅可比（足端 frame 原点，世界对齐）。"""
+    def contact_jacobians(self, q: Array, at_contact: bool = True) -> Array:
+        """四足 3x18 线速度雅可比。
+
+        at_contact=True 时平移到足端球底（真实接触点，比 frame 原点低 FOOT_RADIUS）：
+        否则「不滑」约束加在球心上方，仿真里的球形足仍可绕真实接触点滚动（实测 ~1 cm/s 漂移）。
+        """
         pin.computeJointJacobians(self.model, self.data, q)
         pin.updateFramePlacements(self.model, self.data)
         Js = []
         for fid in self.foot_fid:
-            J6 = pin.getFrameJacobian(self.model, self.data, fid, pin.ReferenceFrame.LOCAL_WORLD_ALIGNED)
-            Js.append(np.array(J6, dtype=float)[:3])
+            J6 = np.array(pin.getFrameJacobian(self.model, self.data, fid,
+                                               pin.ReferenceFrame.LOCAL_WORLD_ALIGNED), dtype=float)
+            if at_contact:
+                R = np.array(self.data.oMf[fid].rotation)
+                r = R @ np.array([0.0, 0.0, -FOOT_RADIUS])
+                Jlin = J6[:3] - skew(r) @ J6[3:]
+            else:
+                Jlin = J6[:3]
+            Js.append(Jlin)
         return np.vstack(Js)                              # (12,18)
 
     def contact_jdot_v(self, q: Array, v: Array, h: float = 1e-5) -> Array:
@@ -170,76 +186,112 @@ class Wbc:
 
     # ---- 求解 ------------------------------------------------------------
     def compute(self, q: Array, v: Array,
-                p_des: Array, R_des: Array, q_des: Array) -> WbcOutput:
-        from qpsolvers import solve_qp
-        from scipy import sparse
-
+                p_des: Array, R_des: Array, q_des: Array,
+                stance: Array | None = None,
+                lam_ref: Array | None = None,
+                swing: dict | None = None,
+                v_com_des: Array | None = None) -> WbcOutput:
+        """stance: (4,) bool，默认四足支撑；swing: {i: {"p","v","a"}} 摆动腿参考。"""
         cfg = self.cfg
         nc = 12
+        stance = np.ones(4, dtype=bool) if stance is None else np.asarray(stance, dtype=bool)
+        swing = swing or {}
 
         M = self.mass_matrix(q)
         h = self.bias_force(q, v)
-        Jc = self.contact_jacobians(q)
-        Jc_dot_v = self.contact_jdot_v(q, v)
+        Jc_all = self.contact_jacobians(q, at_contact=True)      # 接触点（球底）
+        Jc_frame = self.contact_jacobians(q, at_contact=False)   # frame 原点（摆动腿任务用）
+        Jc_dot_v_all = self.contact_jdot_v(q, v)
 
-        Jcom = self.com_jacobian(q)
+        # 摆动腿：接触行与力臂都置零（作用等效于「该腿不与地面作用」）
+        Jc = Jc_all.copy()
+        Jc_dot_v = Jc_dot_v_all.copy()
+        for i in range(4):
+            if not stance[i]:
+                Jc[3 * i:3 * i + 3] = 0.0
+                Jc_dot_v[3 * i:3 * i + 3] = 0.0
+
         com = np.array(pin.centerOfMass(self.model, self.data, q, v))
         vcom = np.array(self.data.vcom[0])
-
         pin.updateFramePlacements(self.model, self.data)
         Rb = np.array(self.data.oMf[self.base_fid].rotation)
-        w_body = v[3:6]                                    # 本体系角速度
-        w_world = Rb @ w_body
-        Rerr = R_des @ Rb.T
-        ori_err = np.array(pin.log3(Rerr))
-
-        # 任务加速度（忽略 J̇ 的次要项：站立/小速度下可忽略，已记录）
-        a_com = cfg.kp_com * (p_des - com) + cfg.kd_com * (0.0 - vcom)
-        a_ori = cfg.kp_ori * ori_err + cfg.kd_ori * (0.0 - w_world)
-        q_j = q[self.idx_q]
-        v_j = v[self.idx_v]
-        a_post = cfg.kp_post * (q_des - q_j) + cfg.kd_post * (0.0 - v_j)
-
-        # 姿态任务：base frame 的世界对齐角雅可比（行 3:6），与 qdd 的角加速度对应
+        w_world = Rb @ v[3:6]
+        ori_err = np.array(pin.log3(R_des @ Rb.T))
+        Jcom = self.com_jacobian(q)
         Jb6 = pin.getFrameJacobian(self.model, self.data, self.base_fid,
                                    pin.ReferenceFrame.LOCAL_WORLD_ALIGNED)
         Jori = np.array(Jb6, dtype=float)[3:6]
         Jpost = np.zeros((self.nj, self.nv))
         Jpost[np.arange(self.nj), self.idx_v] = 1.0
 
-        # 代价：w ||J q̈ - a||²
-        n = self.nv + 2 * nc              # [q̈(18), τ(12), λ(12)] = 42
+        q_j = q[self.idx_q]
+        v_j = v[self.idx_v]
+        tasks = [
+            (cfg.w_com, Jcom, cfg.kp_com * (p_des - com)
+             + cfg.kd_com * (np.zeros(3) if v_com_des is None else np.asarray(v_com_des) - vcom)),
+            (cfg.w_ori, Jori, cfg.kp_ori * ori_err + cfg.kd_ori * (0.0 - w_world)),
+            (cfg.w_post, Jpost, cfg.kp_post * (q_des - q_j) + cfg.kd_post * (0.0 - v_j)),
+        ]
+
+        # 摆动腿笛卡尔 PD：J_foot q̈ = a_des
+        for i, ref in swing.items():
+            Jf = Jc_frame[3 * i:3 * i + 3]
+            p_f = np.array(self.data.oMf[self.foot_fid[i]].translation)
+            v_f = Jf @ v
+            a = (cfg.kp_swing * (np.asarray(ref["p"]) - p_f)
+                 + cfg.kd_swing * (np.asarray(ref["v"]) - v_f)
+                 + np.asarray(ref.get("a", np.zeros(3))))
+            tasks.append((cfg.w_swing, Jf, a))
+
+        n = self.nv + 2 * nc
         H = np.zeros((n, n))
         g = np.zeros(n)
-        for w, J, a in ((cfg.w_com, Jcom, a_com), (cfg.w_ori, Jori, a_ori), (cfg.w_post, Jpost, a_post)):
+        for w, J, a in tasks:
             H[:self.nv, :self.nv] += 2.0 * w * (J.T @ J)
             g[:self.nv] += -2.0 * w * (J.T @ a)
         H[:self.nv, :self.nv] += 2e-8 * np.eye(self.nv)
-        H[self.nv:self.nv + nc, self.nv:self.nv + nc] += 2.0 * cfg.reg_lam * np.eye(nc)
-        H[self.nv + nc:, self.nv + nc:] += 2.0 * cfg.reg_tau * np.eye(nc)
 
-        # 等式：动力学 + 硬接触（不滑）
+        # 力跟踪：w ||λ - λ_ref||²（只对支撑腿有参考；摆动腿 λ=0 由界固定）
+        if lam_ref is not None:
+            lam_t = np.asarray(lam_ref, dtype=float).reshape(-1).copy()
+            lam_t[~np.repeat(stance, 3)] = 0.0
+            H[self.nv + nc:, self.nv + nc:] += 2.0 * cfg.w_force * np.eye(nc)
+            g[self.nv + nc:] += -2.0 * cfg.w_force * lam_t
+        else:
+            H[self.nv + nc:, self.nv + nc:] += 2.0 * cfg.reg_lam * np.eye(nc)
+        H[self.nv:self.nv + nc, self.nv:self.nv + nc] += 2.0 * cfg.reg_tau * np.eye(nc)
+
+        # 等式：动力学（λ 只经支撑腿的 Jc 进入）+ 接触（摆动腿行为 0=0）
         A_eq = np.zeros((self.nv + nc, n))
         A_eq[:self.nv, :self.nv] = M
-        A_eq[:self.nv, self.nv:self.nv + nc] = -self.S      # S(18x12) @ τ
+        A_eq[:self.nv, self.nv:self.nv + nc] = -self.S
         A_eq[:self.nv, self.nv + nc:] = -Jc.T
-        b_eq = np.r_[-h, -Jc_dot_v]
         A_eq[self.nv:, :self.nv] = Jc
+        b_eq = np.r_[-h, -Jc_dot_v]
 
-        # 不等式：摩擦锥 + 法向力下限
+        # 不等式：支撑腿摩擦锥 + 法向力下限；摆动腿该组约束放开（λ 由界固定为 0）
         G = np.zeros((4 * 5, n))
         hh = np.zeros(4 * 5)
-        for k in range(4):
-            G[k * 5:k * 5 + 4, self.nv + 3 * k:self.nv + 3 * k + 3] = self.cone
-            G[k * 5 + 4, self.nv + 3 * k + 2] = -1.0
-            hh[k * 5 + 4] = -cfg.lam_min
+        for i in range(4):
+            r0 = i * 5
+            if stance[i]:
+                G[r0:r0 + 4, self.nv + 3 * i:self.nv + 3 * i + 3] = self.cone
+                hh[r0:r0 + 4] = 0.0
+                G[r0 + 4, self.nv + 3 * i + 2] = -1.0
+                hh[r0 + 4] = -cfg.lam_min
+            else:
+                hh[r0:r0 + 5] = np.inf
 
         lb = np.full(n, -np.inf)
         ub = np.full(n, np.inf)
-        lb[self.nv + nc:] = self.plant.tau_min
-        ub[self.nv + nc:] = self.plant.tau_max
+        # 变量布局 [q̈(nv), τ(nc), λ(nc)]：力矩界在 τ 块，不能写到 λ 块上
+        lb[self.nv:self.nv + nc] = self.plant.tau_min
+        ub[self.nv:self.nv + nc] = self.plant.tau_max
+        for i in range(4):
+            if not stance[i]:
+                lb[self.nv + nc + 3 * i:self.nv + nc + 3 * i + 3] = 0.0
+                ub[self.nv + nc + 3 * i:self.nv + nc + 3 * i + 3] = 0.0
 
-        # 变量上下界合并进线性不等式（OSQP 直接支持 box，但合并后只更新一组 A/l/u）
         x = self._solve_qp(H, g, G, hh, A_eq, b_eq, lb, ub)
         dt_ms = self._last_solve_ms
 
@@ -252,17 +304,16 @@ class Wbc:
         lam = x[self.nv + nc:].reshape(4, 3)
         self._last_tau = tau.copy()
 
-        # 残差自检（供测试与日志）
         dyn = M @ qdd + h - self.S @ tau - Jc.T @ lam.reshape(-1)
         slip = Jc @ qdd + Jc_dot_v
-        cone = np.max(np.concatenate([[np.max(self.cone @ lam[k])] for k in range(4)]))
+        cone = float(np.max([np.max(self.cone @ lam[i]) if stance[i] else 0.0 for i in range(4)]))
         return WbcOutput(
             tau=tau, lam=lam, qdd=qdd, status="ok", solve_ms=dt_ms,
             residuals={
                 "dyn": float(np.linalg.norm(dyn)),
                 "slip": float(np.linalg.norm(slip)),
-                "cone": float(cone),
-                "lam_min": float(lam[:, 2].min()),
+                "cone": cone,
+                "lam_min": float(lam[stance, 2].min()) if stance.any() else 0.0,
             },
         )
 
