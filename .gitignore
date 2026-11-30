@@ -1,0 +1,36 @@
+# --- 日志与产物（不入库）---
+logs/
+*.csv
+*.png
+*.gif
+*.mp4
+*.onnx
+*.pt
+*.npz
+*.npy
+
+# --- 下载的资产（体积大，用 env/setup_assets.sh 复现）---
+assets/go2/mjcf/
+assets/go2/urdf/
+
+# --- 构建与缓存 ---
+__pycache__/
+*.py[cod]
+.pytest_cache/
+build/
+dist/
+*.egg-info/
+.venv/
+venvs/
+
+# --- 工具缓存 ---
+.zcode/
+
+# --- 编辑器 ---
+.vscode/
+.idea/
+*.swp
+
+# --- 环境安装残留 ---
+Miniforge3-Linux-x86_64.sh
+get-pip.py
