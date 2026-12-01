@@ -104,7 +104,9 @@ celerybeat.pid
 # Environments
 .env
 .venv
-env/
+# Anchored to repo root: an unanchored `env/` also matched source dirs such as
+# extern/rsl_rl/rsl_rl/env/ and silently dropped them from the index.
+/env/
 venv/
 ENV/
 env.bak/

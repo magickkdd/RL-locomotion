@@ -85,7 +85,18 @@ fi
 cd "$REPO" || exit 1
 
 # ---------------------------------------------------------------------------
-# 2) rsl_rl：PYTHONPATH 直连优先（省 2 min），失败再 pip install -e
+# 2) 防线：rsl_rl/env 必须真的在仓库里（根 .gitignore 的 env/ 曾把它误伤，
+#    导致 clone 后 import rsl_rl.env 才报 ModuleNotFoundError，天书报错）
+# ---------------------------------------------------------------------------
+if [ ! -f extern/rsl_rl/rsl_rl/env/vec_env.py ]; then
+  echo "rsl_rl.env missing (被 .gitignore env/ 误伤?): extern/rsl_rl/rsl_rl/env/vec_env.py not found" | tee -a "$LOG"
+  echo "  fix: 根 .gitignore 用 /env/ 锚定，并确认该目录已入库" | tee -a "$LOG"
+  ls -la extern/rsl_rl/rsl_rl/ 2>&1 | tee -a "$LOG" || true
+  exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# 3) rsl_rl：PYTHONPATH 直连优先（省 2 min），失败再 pip install -e
 # ---------------------------------------------------------------------------
 export PYTHONPATH="$PWD/extern/rsl_rl:${PYTHONPATH:-}"
 if ! attempt 120 "$PY" -c "import rsl_rl; print('rsl_rl OK', rsl_rl.__file__)"; then
@@ -94,7 +105,7 @@ if ! attempt 120 "$PY" -c "import rsl_rl; print('rsl_rl OK', rsl_rl.__file__)"; 
 fi
 
 # ---------------------------------------------------------------------------
-# 3) 编译 MPC：缓存命中则跳过（key = mpc_osqp.cc + extern/osqp/src/*.c 的 md5）
+# 4) 编译 MPC：缓存命中则跳过（key = mpc_osqp.cc + extern/osqp/src/*.c 的 md5）
 # ---------------------------------------------------------------------------
 CACHE=/data/cache
 mkdir -p "$CACHE"
@@ -125,7 +136,7 @@ fi
 run 120 "$PY" -c "import mpc_osqp; print('mpc_osqp OK')"
 
 # ---------------------------------------------------------------------------
-# 4) distutils / tensorboard 直接验证（smoke 之前，避免 train.py 才炸）
+# 5) distutils / tensorboard 直接验证（smoke 之前，避免 train.py 才炸）
 # ---------------------------------------------------------------------------
 TB_CMD="from torch.utils.tensorboard import SummaryWriter; print('tb OK')"
 if ! attempt 120 "$PY" -c "$TB_CMD"; then
@@ -140,7 +151,7 @@ if ! attempt 120 "$PY" -c "$TB_CMD"; then
 fi
 
 # ---------------------------------------------------------------------------
-# 5) 训练前：URDF 里所有 mesh 必须真实存在（计数与循环用同一正则）
+# 6) 训练前：URDF 里所有 mesh 必须真实存在（计数与循环用同一正则）
 # ---------------------------------------------------------------------------
 run 120 "$PY" - <<'PY'
 import pathlib, re, sys
@@ -168,7 +179,7 @@ print(f"URDF meshes OK (n={len(refs)})")
 PY
 
 # ---------------------------------------------------------------------------
-# 6) 训练
+# 7) 训练
 # ---------------------------------------------------------------------------
 cd RL_Environment || exit 1
 CKPT=/data/ckpt/$(date +%m%d_%H%M)
@@ -183,7 +194,7 @@ echo "events: ${EVENTS:-NONE}" | tee -a "$LOG"
 run 7200 "$PY" train.py task=Go2 headless=True sim.no_camera=True num_envs=$ENVS max_iterations=$ITERS
 
 # ---------------------------------------------------------------------------
-# 7) 归档：ckpt + TensorBoard 一并放 /data/runs_logs 便于下载
+# 8) 归档：ckpt + TensorBoard 一并放 /data/runs_logs 便于下载
 # ---------------------------------------------------------------------------
 find "$TENSORBOARD_LOGDIR" -name "model_*.pt" -exec cp -v {} "$CKPT"/ \; 2>&1 | tail -3 | tee -a "$LOG" || true
 STAMP=$(date +%m%d_%H%M)
