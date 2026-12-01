@@ -1,13 +1,22 @@
 #!/bin/bash
 # 云端一键训练（单文件，逻辑内嵌）。启动：bash /code/workspace/run.sh
 # 只有 /data 持久；token 只从 /data/secrets/gh_token 读，不写进本文件、不进仓库、不进 URL。
-# 可调：ENVS（默认 64）/ ITERS（默认 50）/ JOBS（编译并行度，默认 8）/ SMOKE_ITERS（默认 1）
+# 可调：ENVS=64 / ITERS=50 / SMOKE_ITERS=1 / JOBS=8
 set -uo pipefail
+
+# py3.8 + 新 setuptools 的 distutils shim 是训练启动失败的主因：强制用 stdlib distutils
+export SETUPTOOLS_USE_DISTUTILS=stdlib
 
 PY=/data/env/py38/bin/python
 export LD_LIBRARY_PATH=/data/env/py38/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64:${LD_LIBRARY_PATH:-}
-export TENSORBOARD_LOGDIR=${TENSORBOARD_LOGDIR:-/data/tb/$(date +%m%d_%H%M)}
-mkdir -p "$TENSORBOARD_LOGDIR" /data/runs_logs /data/ckpt
+export PIP_CACHE_DIR=/data/pipcache
+mkdir -p /data/runs_logs /data/ckpt /data/cache "$PIP_CACHE_DIR"
+
+# TensorBoard 目录由平台注入（如 /train-events/jobs/<id>/tb/var/log/training），保留平台值
+if [ -z "${TENSORBOARD_LOGDIR:-}" ]; then
+  export TENSORBOARD_LOGDIR=/data/tb/$(date +%m%d_%H%M)
+fi
+mkdir -p "$TENSORBOARD_LOGDIR" 2>/dev/null || true
 
 NAME=go2_train
 LOG=/data/runs_logs/${NAME}_$(date +%H%M%S).log
@@ -30,51 +39,124 @@ attempt() {   # 失败返回非零，不退出（用于可回退步骤）
   return "${PIPESTATUS[0]}"
 }
 
-cd /code/workspace
-rm -rf repo
-if [ -f /data/secrets/gh_token ]; then
-  GH_TOKEN=$(cat /data/secrets/gh_token)
-  echo "clone via token" | tee -a "$LOG"
-  timeout 900 git -c credential.helper='!f(){ echo username=x-access-token; echo password=$GH_TOKEN; };f' \
-    clone --depth 1 https://github.com/magickkdd/RL-locomotion.git repo 2>&1 | tee -a "$LOG"
-  [ "${PIPESTATUS[0]}" -ne 0 ] && exit 1
-else
-  run 900 git clone --depth 1 https://github.com/magickkdd/RL-locomotion.git repo
+tb_check() { "$PY" -c "from torch.utils.tensorboard import SummaryWriter; print('tb OK')"; }
+
+# ---------------------------------------------------------------------------
+# 1) 取代码：/data/repo 复用 → 3 次重试 → codeload 兜底
+# ---------------------------------------------------------------------------
+cd /code/workspace || exit 1
+REPO=repo
+repo_reuse=no
+if [ -d /data/repo/.git ]; then
+  echo "[$(date +%H:%M:%S)] try reuse /data/repo" | tee -a "$LOG"
+  if timeout 300 git -C /data/repo fetch --depth 1 origin main >>"$LOG" 2>&1 \
+     && timeout 120 git -C /data/repo reset --hard FETCH_HEAD >>"$LOG" 2>&1; then
+    rm -rf "$REPO" && cp -a /data/repo "$REPO" && repo_reuse=yes
+  else
+    echo "reuse failed, fall back to clone" | tee -a "$LOG"
+  fi
 fi
-cd repo || exit 1
 
-run 600 "$PY" -m pip install -e extern/rsl_rl
+if [ "$repo_reuse" = no ]; then
+  ok=no
+  for i in 1 2 3; do
+    rm -rf "$REPO"
+    echo "[$(date +%H:%M:%S)] clone attempt $i/3" | tee -a "$LOG"
+    if [ -f /data/secrets/gh_token ]; then
+      GH_TOKEN=$(cat /data/secrets/gh_token)
+      timeout 600 git -c credential.helper='!f(){ echo username=x-access-token; echo password=$GH_TOKEN; };f' \
+        clone --depth 1 https://github.com/magickkdd/RL-locomotion.git "$REPO" >>"$LOG" 2>&1 && ok=yes
+    else
+      timeout 600 git clone --depth 1 https://github.com/magickkdd/RL-locomotion.git "$REPO" >>"$LOG" 2>&1 && ok=yes
+    fi
+    [ "$ok" = yes ] && break
+    sleep 10
+  done
+  if [ "$ok" = no ]; then
+    echo "clone retry exhausted -> codeload" | tee -a "$LOG"
+    rm -rf "$REPO" repo.tgz
+    if timeout 600 curl -L --retry 5 --retry-all-errors -o repo.tgz \
+         https://codeload.github.com/magickkdd/RL-locomotion/tar.gz/refs/heads/main >>"$LOG" 2>&1; then
+      mkdir -p "$REPO" && tar xzf repo.tgz -C "$REPO" --strip-components=1 && ok=yes
+    fi
+  fi
+  [ "$ok" = yes ] || { echo "clone: reuse/retry/codeload all failed" | tee -a "$LOG"; exit 1; }
+  # 存回持久盘，供后续任务复用
+  rm -rf /data/repo && cp -a "$REPO" /data/repo 2>/dev/null || true
+fi
+cd "$REPO" || exit 1
 
-# --- 编译前打印版本（py3.8 需要 vendored pybind11 <= 2.13）---
+# ---------------------------------------------------------------------------
+# 2) rsl_rl：PYTHONPATH 直连优先（省 2 min），失败再 pip install -e
+# ---------------------------------------------------------------------------
+export PYTHONPATH="$PWD/extern/rsl_rl:${PYTHONPATH:-}"
+if ! attempt 120 "$PY" -c "import rsl_rl; print('rsl_rl OK', rsl_rl.__file__)"; then
+  echo "PYTHONPATH import failed -> pip install -e extern/rsl_rl" | tee -a "$LOG"
+  run 600 "$PY" -m pip install -e extern/rsl_rl
+fi
+
+# ---------------------------------------------------------------------------
+# 3) 编译 MPC：缓存命中则跳过（key = mpc_osqp.cc + extern/osqp/src/*.c 的 md5）
+# ---------------------------------------------------------------------------
+CACHE=/data/cache
+mkdir -p "$CACHE"
+KEY=$(cat MPC_Controller/convex_MPC/mpc_osqp.cc extern/osqp/src/*.c | md5sum | cut -d' ' -f1)
+CACHE_DIR="$CACHE/mpc_osqp_$KEY"
+cache_hit=no
+if [ -d "$CACHE_DIR" ] && PYTHONPATH="$CACHE_DIR" "$PY" -c "import mpc_osqp" >>"$LOG" 2>&1; then
+  cp "$CACHE_DIR"/mpc_osqp*.so ./ 2>/dev/null && cache_hit=yes
+fi
+
 PB_H=extern/pybind11/include/pybind11/detail/common.h
 PB_VER=$(awk '/PYBIND11_VERSION_MAJOR/{m=$3} /PYBIND11_VERSION_MINOR/{n=$3} /PYBIND11_VERSION_PATCH/{p=$3} END{printf "%s.%s.%s", m, n, p}' "$PB_H" 2>/dev/null)
 PY_VER=$("$PY" -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')" 2>/dev/null || echo "?")
-echo "pybind11=$PB_VER python=$PY_VER" | tee -a "$LOG"
+echo "pybind11=$PB_VER python=$PY_VER cache_hit=$cache_hit repo_reuse=$repo_reuse" | tee -a "$LOG"
 
-# --- 编译 MPC 绑定：pip 失败回退到 setup.py build_ext --inplace；两次都失败才退出 ---
-if ! attempt 1800 "$PY" -m pip install -e .; then
-  echo "pip install -e . 失败，回退 setup.py build_ext --inplace" | tee -a "$LOG"
-  if ! attempt 1800 "$PY" setup.py build_ext --inplace; then
-    echo "BUILD FAILED。若日志出现 'PYTHON < 3.9 IS UNSUPPORTED'，说明 vendored pybind11 版本过高（应为 2.13.x，支持 py3.8）。" | tee -a "$LOG"
+if [ "$cache_hit" = no ]; then
+  if ! attempt 1800 "$PY" -m pip install -e .; then
+    echo "pip install -e . 失败，回退 setup.py build_ext --inplace" | tee -a "$LOG"
+    if ! attempt 1800 "$PY" setup.py build_ext --inplace; then
+      echo "BUILD FAILED。若日志出现 'PYTHON < 3.9 IS UNSUPPORTED'，说明 vendored pybind11 版本过高（应为 2.13.x，支持 py3.8）。" | tee -a "$LOG"
+      exit 1
+    fi
+  fi
+  mkdir -p "$CACHE_DIR" && cp mpc_osqp*.so "$CACHE_DIR"/ 2>/dev/null || true
+fi
+
+# 编译后立刻验证
+run 120 "$PY" -c "import mpc_osqp; print('mpc_osqp OK')"
+
+# ---------------------------------------------------------------------------
+# 4) distutils / tensorboard 直接验证（smoke 之前，避免 train.py 才炸）
+# ---------------------------------------------------------------------------
+if ! attempt 120 tb_check; then
+  echo "tb check failed -> 回退 setuptools==59.5.0" | tee -a "$LOG"
+  run 300 "$PY" -m pip install "setuptools==59.5.0" wheel
+  if ! attempt 120 tb_check; then
+    echo "SETUPTOOLS_USE_DISTUTILS=$SETUPTOOLS_USE_DISTUTILS" | tee -a "$LOG"
+    "$PY" -c "import setuptools, sys; print('setuptools', setuptools.__version__, 'python', sys.version)" 2>&1 | tee -a "$LOG" || true
+    echo "tb check STILL failing, exit" | tee -a "$LOG"
     exit 1
   fi
 fi
-# 编译后立刻验证，不要等到训练时才 ImportError
-run 120 "$PY" -c "import mpc_osqp; print('mpc_osqp OK')"
 
-# --- 训练前：URDF 里所有 mesh 必须真实存在 ---
+# ---------------------------------------------------------------------------
+# 5) 训练前：URDF 里所有 mesh 必须真实存在（计数与循环用同一正则）
+# ---------------------------------------------------------------------------
 run 120 "$PY" - <<'PY'
 import pathlib, re, sys
 urdf = pathlib.Path("assets/go2/urdf/urdf/go2_description.urdf")
 if not urdf.exists():
     print(f"MISSING URDF: {urdf}"); sys.exit(1)
 text = urdf.read_text()
+refs = re.findall(r'filename="([^"]+)"', text)
+if len(refs) == 0:
+    print("URDF has 0 mesh refs — 格式变了？拒绝静默通过"); sys.exit(1)
 missing = []
-for fn in re.findall(r'filename="([^"]+)"', text):
+for fn in refs:
     p = fn
     if p.startswith("package://"):
-        rest = p[len("package://"):]                  # <pkg>/<path> -> assets/<pkg>/<path>
-        p = pathlib.Path("assets") / rest
+        p = pathlib.Path("assets") / p[len("package://"):]
     path = pathlib.Path(p) if pathlib.Path(p).is_absolute() else (urdf.parent / p)
     if not path.exists():
         missing.append(f"{fn} -> {path.resolve()}")
@@ -83,19 +165,29 @@ if missing:
     for m in missing:
         print("  " + m)
     sys.exit(1)
-print(f"URDF meshes OK ({len(re.findall(chr(34) + 'filename=' + chr(34), text))} refs)")
+print(f"URDF meshes OK (n={len(refs)})")
 PY
 
+# ---------------------------------------------------------------------------
+# 6) 训练
+# ---------------------------------------------------------------------------
 cd RL_Environment || exit 1
 CKPT=/data/ckpt/$(date +%m%d_%H%M)
 mkdir -p "$CKPT"
 echo "=== envs=$ENVS iters=$ITERS jobs=$JOBS tb=$TENSORBOARD_LOGDIR ckpt=$CKPT ===" | tee -a "$LOG"
 
 run 600 "$PY" train.py task=Go2 headless=True sim.no_camera=True num_envs=$ENVS max_iterations=$SMOKE_ITERS
-find "$TENSORBOARD_LOGDIR" -name "events.out.tfevents*" | head -3 | tee -a "$LOG"
+EVENTS=$(find "$TENSORBOARD_LOGDIR" -name "events.out.tfevents*" | head -3)
+echo "events: ${EVENTS:-NONE}" | tee -a "$LOG"
+[ -n "$EVENTS" ] || { echo "smoke 后没有 events 文件，停止（先修 logger）" | tee -a "$LOG"; exit 1; }
 
 run 7200 "$PY" train.py task=Go2 headless=True sim.no_camera=True num_envs=$ENVS max_iterations=$ITERS
 
-cp -v "$TENSORBOARD_LOGDIR"/*/*/model_*.pt "$CKPT"/ 2>&1 | tail -3 | tee -a "$LOG" || true
-tar czf "/data/runs_logs/go2_ckpt_$(date +%m%d_%H%M).tgz" -C "$CKPT" . 2>/dev/null || true
-echo "=== DONE ckpt=$CKPT tb=$TENSORBOARD_LOGDIR ===" | tee -a "$LOG"
+# ---------------------------------------------------------------------------
+# 7) 归档：ckpt + TensorBoard 一并放 /data/runs_logs 便于下载
+# ---------------------------------------------------------------------------
+find "$TENSORBOARD_LOGDIR" -name "model_*.pt" -exec cp -v {} "$CKPT"/ \; 2>&1 | tail -3 | tee -a "$LOG" || true
+STAMP=$(date +%m%d_%H%M)
+tar czf "/data/runs_logs/go2_ckpt_${STAMP}.tgz" -C "$CKPT" . 2>/dev/null || true
+tar czf "/data/runs_logs/go2_tb_${STAMP}.tgz" -C "$(dirname "$TENSORBOARD_LOGDIR")" "$(basename "$TENSORBOARD_LOGDIR")" 2>/dev/null || true
+echo "=== DONE ckpt=$CKPT tb=$TENSORBOARD_LOGDIR (cache_hit=$cache_hit repo_reuse=$repo_reuse) ===" | tee -a "$LOG"
