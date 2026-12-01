@@ -10,7 +10,7 @@
 | M0 | 1 | Miniforge + env + Go2 资产 + 力矩链路 | import 通过；MJCF 1000 步不发散；**PD 站立 5 s 且稳定段（t≥1 s）roll/pitch<15°、四足接触力>1 N** | — （闸门本身即最低要求） | ✅ 通过 | `logs/setup.log` RESULT=main；`logs/pd_stand.csv` |
 | M1 | 1–5 | Pinocchio 封装、手写 RNEA、QP 力分配 | FK 绝对误差<1e-9 m；RNEA 相对<1e-8；M 相对<1e-8；ABA 往返<1e-9；力分配满足摩擦锥 | — | ✅ 通过 | `pytest` 19 passed；`scripts/01_dynamics_check.py` |
 | M2 | 6–7 | SRBD/LIPM/DCM + 线性化与 20 ms 离散化 | A/B 解析 vs 中心差分 <1e-5；0.5 s 开环 pos<5 cm、att<5° | 超标且不可归因→停下；可归因→记未达标进 M3 | ✅ 模型通过 / ⚠️ 50 Hz 姿态未达标（可归因） | `pytest` 29 passed；`logs/m2_run.txt`、`logs/srbd_validation.csv` |
-| M3 | 8–9.5 | WBC QP（q̈,τ,λ）+ MuJoCo 力矩闭环 | 稳定段 CoM<2 cm、\|roll,pitch\|<3°、τ 不超 ctrlrange | 站立 10 s、CoM<5 cm | ✅ 通过 | `pytest` 38 passed；`logs/stand_metrics.csv`、`logs/stand_wbc.png` |
+| M3 | 8–9.5 | WBC QP（q̈,τ,λ）+ MuJoCo 力矩闭环 | 稳定段 CoM<2 cm、\|roll,pitch\|<3°、τ 不超 ctrlrange | 站立 10 s、CoM<5 cm | ✅ 通过 | `pytest` 38 passed；`logs/stand_metrics.csv`；`docs/media/m3_stand.gif` |
 | M4 | 10–12 | SRBD 凸 MPC + 步态 FSM + controller | 平地 trot 1 m/s 持续 30 s | 0.3 m/s 持续 10 s | ❌ 未通过（Step1 4.5 s 后滚转发散；Step2 足端跟不上） | `pytest` 51 passed；`logs/trot_metrics.csv`、`logs/trot_series.csv` |
 | M5 | 12.5–14 | MJX 训练 + ONNX 导出 + 推理闭环 + 实时化 | 256 env 跑通 训练→导出→推理；对齐误差<1e-4 | 4 GB 卡不可行→CPU PPO，标注「小规模验证」 | ⬜ | — |
 | M6 | 14 | 报告 + 演示 + 自评矩阵 | 他人按 README 三条命令复现 | — | ⬜ | — |

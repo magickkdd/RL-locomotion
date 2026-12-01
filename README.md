@@ -41,6 +41,20 @@ python scripts/04_trot.py                 # M4：trot（Step1 原地 / Step2 1 m
 
 `--duration` 走 CLI；`kp / kd / 目标关节角` 走环境变量 `KP / KD / STAND_Q`（每轮只改一个变量）。
 
+## 可视化
+
+每个里程碑都留 GIF（首帧 PNG + 可选 MP4），见 [docs/media/README.md](docs/media/README.md)：
+
+| 模块 | 文件 |
+|---|---|
+| M3 站立 | `docs/media/m3_stand.gif`（10 s，35° 斜视角） |
+| M3 瘫倒对照 | `docs/media/m3_collapse.gif`（零力矩 2 s） |
+
+```bash
+python scripts/05_media_m3.py     # 渲染后端 osmesa；自动压到 ≤8 MB
+```
+Windows 镜像：`C:\Users\czx\Desktop\RL_media\`
+
 ## 目录
 
 ```
