@@ -39,8 +39,6 @@ attempt() {   # 失败返回非零，不退出（用于可回退步骤）
   return "${PIPESTATUS[0]}"
 }
 
-tb_check() { "$PY" -c "from torch.utils.tensorboard import SummaryWriter; print('tb OK')"; }
-
 # ---------------------------------------------------------------------------
 # 1) 取代码：/data/repo 复用 → 3 次重试 → codeload 兜底
 # ---------------------------------------------------------------------------
@@ -129,10 +127,11 @@ run 120 "$PY" -c "import mpc_osqp; print('mpc_osqp OK')"
 # ---------------------------------------------------------------------------
 # 4) distutils / tensorboard 直接验证（smoke 之前，避免 train.py 才炸）
 # ---------------------------------------------------------------------------
-if ! attempt 120 tb_check; then
+TB_CMD="from torch.utils.tensorboard import SummaryWriter; print('tb OK')"
+if ! attempt 120 "$PY" -c "$TB_CMD"; then
   echo "tb check failed -> 回退 setuptools==59.5.0" | tee -a "$LOG"
   run 300 "$PY" -m pip install "setuptools==59.5.0" wheel
-  if ! attempt 120 tb_check; then
+  if ! attempt 120 "$PY" -c "$TB_CMD"; then
     echo "SETUPTOOLS_USE_DISTUTILS=$SETUPTOOLS_USE_DISTUTILS" | tee -a "$LOG"
     "$PY" -c "import setuptools, sys; print('setuptools', setuptools.__version__, 'python', sys.version)" 2>&1 | tee -a "$LOG" || true
     echo "tb check STILL failing, exit" | tee -a "$LOG"
