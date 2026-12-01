@@ -268,3 +268,24 @@ QP p99 0.36 ms 满足 500 Hz。扰动幅度 3 N·s 只产生 0.37 cm 偏移，�
    稳态不可区分，作为事实记录，不当作消融结论。
 6. **云端不可达**：本机没有 `/data`、没有云端 CLI/凭证，Phase 4.2–4.3 的吞吐标定与训练无法执行；
    已交付 `scripts/cloud/run.sh` 与 `tasks/go2.py`，未编造任何吞吐/收益数字。
+
+---
+
+## 2026-12-02 · 地形能力边界测量（只改地形）
+
+**实现**（`RL_Environment/mujoco_bridge.py`）：`TERRAIN=flat|rough|stairs`、`TERRAIN_AMP`、`TERRAIN_SEED`。
+- rough：201×201 高度场覆盖 8×8 m，固定 seed 正态噪声 → `scipy.ndimage.gaussian_filter` 低通（sigma 从 3 格起，
+  不满足梯度约束则 ×1.25，最多 30 轮）→ 归一化到 0..1，由 hfield 的 elevation 缩放到 `AMP`。
+  实测相邻格高差 0.23 / 0.58 / 1.16 cm（2 / 5 / 10 cm 档），满足 ≤2 cm。
+- stairs：3 级 box，每级高 `AMP`、宽 0.4 m，从 x=1.0 m 起。
+- hfield 的 `size` 第 4 项（base）必须 **> 0**，写 0 会报 `size parameter is not positive`，用 1e-4。
+
+**踩的坑（重要）**：出生高度最初按 (0,0) 点地形高度抬高，另外三只脚仍可能插进土包，
+MuJoCo 给出 **648 kN** 的穿模接触力把机器人钉死 —— 表现为「20 s 原地不动但不摔」（vx=0.000、foot_z 恒定、τ 只有 2–5 N·m）。
+改成「足底足迹内（±0.3 × ±0.22 m）最高点 + 2 cm」后恢复正常。**这类数值不会自己暴露成崩溃，只会伪装成"能力不足"。**
+
+**结果**：rough 2/5/10 cm 均 20 s 不摔（0.424/0.426/0.428 m/s，姿态 3.3/3.9/9.2°）；
+stairs 5 cm 与 10 cm 分别 3.1 s / 3.2 s 翻倒；Min 与 Fsm 在 rough 5 cm 上完全一致。
+接触力在踩到土包时可见 1–5 kN 的冲击尖峰（刚体+软接触的数值特性），控制器不使用接触力，不影响结论。
+
+**seed** = 7（全表统一）。

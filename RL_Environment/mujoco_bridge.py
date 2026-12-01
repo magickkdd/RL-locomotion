@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import os
 import pathlib
 
 import numpy as np
@@ -20,12 +21,24 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
 class Go2MuJoCo:
-    def __init__(self, cfg_path: str | pathlib.Path | None = None):
+    def __init__(self, cfg_path: str | pathlib.Path | None = None,
+                 terrain: str | None = None, amp: float | None = None,
+                 seed: int | None = None, ruler: bool = False):
         cfg_path = pathlib.Path(cfg_path) if cfg_path else ROOT / "configs/go2.yaml"
         with open(cfg_path, "r", encoding="utf-8") as f:
             self.cfg = yaml.safe_load(f)
 
-        self.model = mujoco.MjModel.from_xml_path(str(ROOT / self.cfg["assets"]["mjcf"]))
+        self.terrain = (terrain or os.environ.get("TERRAIN", "flat")).lower()
+        self.terrain_amp = float(amp if amp is not None else os.environ.get("TERRAIN_AMP", 0.0))
+        self.terrain_seed = int(seed if seed is not None else os.environ.get("TERRAIN_SEED", 0))
+        self.ruler = ruler or os.environ.get("TERRAIN_RULER", "0") == "1"
+        self.hfield = None
+        self.terrain_height = 0.0          # 出生点处的地形高度
+
+        xml_path = self._scene_xml()
+        self.model = mujoco.MjModel.from_xml_path(str(xml_path))
+        if self.hfield is not None:
+            self.model.hfield_data[:] = self.hfield.ravel()
         self.model.opt.timestep = float(self.cfg["control"]["sim_dt"])
         self.data = mujoco.MjData(self.model)
         self.dt = float(self.model.opt.timestep)
@@ -57,12 +70,87 @@ class Go2MuJoCo:
         self.reset()
 
     # ------------------------------------------------------------------
+    # 地形（只加地形，不动控制器）：TERRAIN=flat|rough|stairs
+    # ------------------------------------------------------------------
+    def _scene_xml(self) -> pathlib.Path:
+        scene = ROOT / self.cfg["assets"]["mjcf"]
+        if self.terrain == "flat":
+            return scene
+
+        text = scene.read_text(encoding="utf-8")
+        amp = self.terrain_amp
+        extra_asset, extra_world = "", ""
+
+        if self.terrain == "rough":
+            # 8x8 m 高度场，201x201 网格；相邻格高差 <= 2 cm（低通后归一化）
+            n = 201
+            self.hfield = self._rough_field(n, amp)
+            # 出生高度按「足底足迹内的最高点」抬升，否则另外三只脚会插进土包，
+            # MuJoCo 会给出 ~1e5 N 的穿模接触力把机器人钉住（实测 648 kN）
+            xs = (-0.30, 0.0, 0.30)
+            ys = (-0.22, 0.0, 0.22)
+            self.terrain_height = max(self._hfield_at(x, y) for x in xs for y in ys)
+            extra_asset = (f'<hfield name="terrain" nrow="{n}" ncol="{n}" '
+                           f'size="4 4 {amp:.6f} 0.0001"/>')
+            extra_world = ('<geom name="terrain" type="hfield" hfield="terrain" pos="0 0 0" '
+                           'material="groundplane"/>')
+        elif self.terrain == "stairs":
+            # 3 级台阶：每级高 amp、宽 0.4 m，从 x=1.0 m 开始
+            for i in range(3):
+                h = (i + 1) * amp
+                x = 1.0 + 0.4 * i + 0.2
+                extra_world += (f'<geom name="step{i}" type="box" size="0.2 0.5 {h/2:.6f}" '
+                                f'pos="{x:.3f} 0 {h/2:.6f}" material="groundplane"/>\n    ')
+            self.terrain_height = 0.0
+        else:
+            raise ValueError(f"unknown TERRAIN={self.terrain}")
+
+        if self.ruler:
+            extra_world += ('<geom name="ruler" type="box" size="0.02 0.02 0.05" '
+                            'pos="0.5 0.6 0.05" rgba="0.9 0.2 0.2 1"/>\n    ')
+
+        text = text.replace("<asset>", f"<asset>\n    {extra_asset}", 1)
+        text = text.replace("</worldbody>", f"    {extra_world}\n  </worldbody>", 1)
+        out = scene.with_name("_terrain_generated.xml")
+        out.write_text(text, encoding="utf-8")
+        return out
+
+    def _rough_field(self, n: int, amp: float) -> np.ndarray:
+        """固定 seed 的平滑随机高度场（0..1 归一化，由 hfield 的 elevation 缩放）。"""
+        from scipy.ndimage import gaussian_filter
+
+        rng = np.random.default_rng(self.terrain_seed)
+        z = rng.standard_normal((n, n))
+        sigma = 3.0
+        limit = 0.02 / max(amp, 1e-6)          # 相邻格归一化高差上限
+        for _ in range(30):
+            z = gaussian_filter(z, sigma=sigma, mode="nearest")
+            z = (z - z.min()) / (z.max() - z.min() + 1e-12)
+            d = max(np.abs(np.diff(z, axis=0)).max(), np.abs(np.diff(z, axis=1)).max())
+            if d <= limit:
+                break
+            sigma *= 1.25
+        return z
+
+    def _hfield_at(self, x: float, y: float) -> float:
+        """双线性插值取高度场在 (x,y) 处的高度 [m]。"""
+        if self.hfield is None:
+            return 0.0
+        n = self.hfield.shape[0]
+        fx = (x + 4.0) / 8.0 * (n - 1)
+        fy = (y + 4.0) / 8.0 * (n - 1)
+        i = int(np.clip(round(fy), 0, n - 1))
+        j = int(np.clip(round(fx), 0, n - 1))
+        return float(self.hfield[i, j] * self.terrain_amp)
+
+    # ------------------------------------------------------------------
     def reset(self, base_z: float | None = None) -> None:
         d = self.data
         mujoco.mj_resetData(self.model, d)
         stance = self.cfg["stance"]
         d.qpos[:] = 0.0
-        d.qpos[2] = float(base_z if base_z is not None else stance["base_height"])
+        spawn = float(stance["base_height"]) + self.terrain_height + (0.02 if self.terrain != "flat" else 0.0)
+        d.qpos[2] = float(base_z if base_z is not None else spawn)
         d.qpos[3:7] = [1.0, 0.0, 0.0, 0.0]          # MuJoCo: (w,x,y,z)
         d.qpos[self.qadr] = np.array(stance["joint_angles"] * 4)
         d.qvel[:] = 0.0

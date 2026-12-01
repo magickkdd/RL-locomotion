@@ -25,6 +25,17 @@ base z > 0.15 m、|roll|,|pitch| < 15°、平均速度误差 < 0.2 m/s，三项�
 该状态调用的就是 `ConvexMPCLocomotion`，与 Min 完全同一控制器、同一组固定权重、同一 gait。
 差异只出现在启动/恢复（RecoveryStand）与安全切换，稳态下不可区分——如实记录，不算消融有效。
 
+## 地形能力边界（2026-12-02，只改地形，未调参）
+
+| 地形 | 幅度 | 结果 |
+|---|---|---|
+| flat | — | 20 s 不摔，0.427 m/s（= 基线，Δv<0.001、Δtilt 0.1°） |
+| rough | 2 / 5 / 10 cm | 20 s 均不摔，0.424 / 0.426 / 0.428 m/s，姿态 3.3 / 3.9 / 9.2° |
+| stairs | 5 / 10 cm | **3.1 s / 3.2 s 翻倒**（正面撞立沿） |
+| rough 5 cm（Min） | 5 cm | 与 Fsm 逐项一致（同一控制器） |
+
+详见 [docs/terrain_boundary.md](docs/terrain_boundary.md)；视频 `docs/media/terrain_*.mp4`。
+
 ## 未完成项
 
 - Policy 闭环（需要云端训练出的权重）。
