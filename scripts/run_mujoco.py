@@ -44,6 +44,13 @@ def make_runner(mode: str, ckpt: str | None):
     elif mode == "Min":
         r = RobotRunnerMin()
     elif mode == "Policy":
+        # Policy 需要云端训练出的权重；本机无 Isaac Gym，WeightPolicy 依赖 torch/isaaacgym
+        ckpt_path = Path(ckpt) if ckpt else ROOT / "checkpoints" / "Go2.pth"
+        if not ckpt_path.exists():
+            raise SystemExit(
+                f"[Policy] 缺少权重: {ckpt_path}\n"
+                "先按 README 的两段式流程在云端训练并导出 ckpt，再放到 checkpoints/Go2.pth",
+            )
         from MPC_Controller.robot_runner.RobotRunnerPolicy import RobotRunnerPolicy
         r = RobotRunnerPolicy()
     else:
