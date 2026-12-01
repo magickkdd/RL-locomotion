@@ -238,3 +238,33 @@ QP p99 0.36 ms 满足 500 Hz。扰动幅度 3 N·s 只产生 0.37 cm 偏移，�
 | Step2 30 s | 0.078 | 51.8° | 0.01 | 55/475 ms | 1.30 ms | 0 |
 
 （Step2 的 MPC 耗时是摔后状态病态导致，正常段 p99 ~6 ms。）
+
+---
+
+## 2026-12-01 · 架构迁移决策（M5 起）
+
+**决策**：停用 M0–M4 的自研控制栈（`legacy/`），整体改为复用上游
+`silvery107/rl-mpc-locomotion`：Cheetah 风格凸 MPC + FSM + PPO 调 MPC 权重。
+
+**为什么**：
+1. 自研路线在 M4 卡在 trot（原地 4.5 s 后滚转发散、1 m/s 摆动足跟不上）。继续调是在重写一个已经成熟的控制器，
+   边际收益低；上游有完整的 FSM/步态/摆腿轨迹/接触序列与可训练接口。
+2. 上游的 MPC 是 Python + C++ 绑定（OSQP/qpOASES），与本地 MuJoCo、云端 Isaac Gym 都能接。
+3. 学习目标从「实现控制器」转为「集成 + 调优 + sim2real 前的基础设施」，这更接近岗位需求。
+
+**保留**：`assets/go2/`（MJCF/URDF）、`env/setup.sh`、`src/rl_locomotion/model.py`（Pinocchio 封装），
+以及两条已踩熟的约定：四元数 wxyz/xyzw、按名字映射关节与执行器。
+
+## 2026-12-01 · Phase 0–2 踩坑
+
+1. **Eigen 子模块拉不下来**：`.gitmodules` 指向 gitlab.com（本机 443 超时）。改用系统 Eigen 3.4
+   （`/usr/include/eigen3`）软链到 `extern/eigen3`，编译通过；pybind11/qpOASES/rsl_rl 走 GitHub 正常。
+2. **rsl_rl 版本**：默认 clone 到 6.0.0（API 不同），按上游 README 回退到 `2ad79cf`。
+3. **numpy 2.x 兼容**：上游写于 numpy 1.x，`math.sin((1,1)数组)` 在 2.x 直接 TypeError。
+   在 `LegController.computeLegJacobianAndPosition` 与 `orientation_tools.coordinateRotation/Quat.__init__`
+   做标量化（`float(np.asarray(x).reshape(-1)[0])`），不动算法。
+4. **关节名大小写**：配置模板 `{side}_hip_joint` 必须用大写 `FL/FR/...`，小写匹配不到 MJCF 关节。
+5. **Min 与 Fsm 数值完全相同**：`bridge_MPC_to_RL=True` 时 FSM 直接进 LOCOMOTION，与 Min 是同一控制器；
+   稳态不可区分，作为事实记录，不当作消融结论。
+6. **云端不可达**：本机没有 `/data`、没有云端 CLI/凭证，Phase 4.2–4.3 的吞吐标定与训练无法执行；
+   已交付 `scripts/cloud/run.sh` 与 `tasks/go2.py`，未编造任何吞吐/收益数字。

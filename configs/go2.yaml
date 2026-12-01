@@ -1,0 +1,45 @@
+# Go2 单一配置源：本地 MuJoCo 桥、上游 MPC/FSM、云端 Isaac Gym 环境都从这里读。
+# 数值口径：质量/惯量以 MJCF 15.206 kg 为准（URDF 是 16.087 kg，差 0.881 kg，不混用）。
+
+robot:
+  name: go2
+  body_mass: 15.206
+  # 合成惯量（绕整机 CoM，M2 实测 diag(0.2554, 0.4826, 0.4513)）
+  body_inertia: [0.2554, 0.4826, 0.4513]
+  body_height: 0.247
+  friction: 0.6
+  # (roll, pitch, yaw, x, y, z, wx, wy, wz, vx, vy, vz, gravity_placeholder)
+  # 与上游 GO1 同一组，×10（GO1 与 GO2 腿长一致，质量接近）
+  mpc_weights: [10.0, 15.0, 0.0,
+                0.0, 0.0, 500.0,
+                0.0, 0.0, 1.0,
+                10.0, 10.0, 1.0,
+                0.0]
+
+geometry:
+  abad_link_length: 0.0955      # 髋侧向偏移
+  hip_link_length: 0.213        # thigh
+  knee_link_length: 0.213       # calf
+  knee_link_y_offset: 0.0
+  abad_location: [0.1934, 0.0465, 0.0]
+
+joints:
+  # 上游 leg 0..3 的顺序：0=x+ y+，1=x+ y-，2=x- y+，3=x- y-
+  order: [FL, FR, RL, RR]
+  per_leg: ["{side}_hip_joint", "{side}_thigh_joint", "{side}_calf_joint"]
+
+limits:
+  tau_min: [-23.7, -23.7, -45.43]
+  tau_max: [23.7, 23.7, 45.43]
+
+stance:
+  base_height: 0.247
+  joint_angles: [0.0, 0.9, -1.8]
+
+assets:
+  mjcf: assets/go2/mjcf/scene.xml
+  urdf: assets/go2/urdf/urdf/go2_description.urdf
+
+control:
+  sim_dt: 0.001
+  controller_dt: 0.01
