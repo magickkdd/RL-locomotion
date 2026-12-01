@@ -10,11 +10,8 @@
 
 #pragma once
 
-#include "detail/argument_vector.h"
 #include "detail/common.h"
 #include "detail/descr.h"
-#include "detail/holder_caster_foreign_helpers.h"
-#include "detail/native_enum_data.h"
 #include "detail/type_caster_base.h"
 #include "detail/typeid.h"
 #include "pytypes.h"
@@ -56,113 +53,6 @@ cast_op(make_caster<T> &&caster) {
     return std::move(caster).operator result_t();
 }
 
-template <typename EnumType>
-class type_caster_enum_type {
-private:
-    using Underlying = typename std::underlying_type<EnumType>::type;
-
-public:
-    static constexpr auto name = const_name<EnumType>();
-
-    template <typename SrcType>
-    static handle cast(SrcType &&src, return_value_policy, handle parent) {
-        handle native_enum
-            = global_internals_native_enum_type_map_get_item(std::type_index(typeid(EnumType)));
-        if (native_enum) {
-            return native_enum(static_cast<Underlying>(src)).release();
-        }
-        return type_caster_base<EnumType>::cast(
-            std::forward<SrcType>(src),
-            // Fixes https://github.com/pybind/pybind11/pull/3643#issuecomment-1022987818:
-            return_value_policy::copy,
-            parent);
-    }
-
-    template <typename SrcType>
-    static handle cast(SrcType *src, return_value_policy policy, handle parent) {
-        return cast(*src, policy, parent);
-    }
-
-    bool load(handle src, bool convert) {
-        handle native_enum
-            = global_internals_native_enum_type_map_get_item(std::type_index(typeid(EnumType)));
-        if (native_enum) {
-            if (!isinstance(src, native_enum)) {
-                return false;
-            }
-            type_caster<Underlying> underlying_caster;
-            if (!underlying_caster.load(src.attr("value"), convert)) {
-                pybind11_fail("native_enum internal consistency failure.");
-            }
-            native_value = static_cast<EnumType>(static_cast<Underlying>(underlying_caster));
-            native_loaded = true;
-            return true;
-        }
-
-        type_caster_base<EnumType> legacy_caster;
-        if (legacy_caster.load(src, convert)) {
-            legacy_ptr = static_cast<EnumType *>(legacy_caster);
-            return true;
-        }
-        return false;
-    }
-
-    template <typename T>
-    using cast_op_type = detail::cast_op_type<T>;
-
-    // NOLINTNEXTLINE(google-explicit-constructor)
-    operator EnumType *() { return native_loaded ? &native_value : legacy_ptr; }
-
-    // NOLINTNEXTLINE(google-explicit-constructor)
-    operator EnumType &() {
-        if (!native_loaded && !legacy_ptr) {
-            throw reference_cast_error();
-        }
-        return native_loaded ? native_value : *legacy_ptr;
-    }
-
-private:
-    EnumType native_value; // if loading a py::native_enum
-    bool native_loaded = false;
-    EnumType *legacy_ptr = nullptr; // if loading a py::enum_
-};
-
-template <typename EnumType, typename SFINAE = void>
-struct type_caster_enum_type_enabled : std::true_type {};
-
-template <typename T>
-struct type_uses_type_caster_enum_type {
-    static constexpr bool value
-        = std::is_enum<T>::value && type_caster_enum_type_enabled<T>::value;
-};
-
-template <typename EnumType>
-class type_caster<EnumType, detail::enable_if_t<type_uses_type_caster_enum_type<EnumType>::value>>
-    : public type_caster_enum_type<EnumType> {};
-
-template <typename T, detail::enable_if_t<std::is_enum<T>::value, int> = 0>
-bool isinstance_native_enum_impl(handle obj, const std::type_info &tp) {
-    handle native_enum = global_internals_native_enum_type_map_get_item(tp);
-    if (!native_enum) {
-        return false;
-    }
-    return isinstance(obj, native_enum);
-}
-
-template <typename T, detail::enable_if_t<!std::is_enum<T>::value, int> = 0>
-bool isinstance_native_enum_impl(handle, const std::type_info &) {
-    return false;
-}
-
-template <typename T>
-bool isinstance_native_enum(handle obj, const std::type_info &tp) {
-    return isinstance_native_enum_impl<intrinsic_t<T>>(obj, tp);
-}
-
-// Defined below, after `cast_is_temporary_value_reference`.
-template <typename T, typename SFINAE = void>
-struct cast_refers_to_caster;
-
 template <typename type>
 class type_caster<std::reference_wrapper<type>> {
 private:
@@ -180,7 +70,6 @@ private:
 public:
     bool load(handle src, bool convert) { return subcaster.load(src, convert); }
     static constexpr auto name = caster_t::name;
-    static constexpr bool refers_to_caster = cast_refers_to_caster<reference_t>::value;
     static handle
     cast(const std::reference_wrapper<type> &src, return_value_policy policy, handle parent) {
         // It is definitely wrong to take ownership of this pointer, so mask that rvp
@@ -204,7 +93,8 @@ public:                                                                         
     template <typename T_,                                                                        \
               ::pybind11::detail::enable_if_t<                                                    \
                   std::is_same<type, ::pybind11::detail::remove_cv_t<T_>>::value,                 \
-                  int> = 0>                                                                       \
+                  int>                                                                            \
+              = 0>                                                                                \
     static ::pybind11::handle cast(                                                               \
         T_ *src, ::pybind11::return_value_policy policy, ::pybind11::handle parent) {             \
         if (!src)                                                                                 \
@@ -222,19 +112,15 @@ public:                                                                         
     template <typename T_>                                                                        \
     using cast_op_type = ::pybind11::detail::movable_cast_op_type<T_>
 
-// Treat TypeError, ValueError, and OverflowError as conversion failures.
-// Propagate other exceptions.
-inline void clear_likely_arithmetic_conversion_error() {
-    if (PyErr_Occurred() == nullptr) {
-        return;
-    }
-    if (PyErr_ExceptionMatches(PyExc_TypeError) == 0
-        && PyErr_ExceptionMatches(PyExc_ValueError) == 0
-        && PyErr_ExceptionMatches(PyExc_OverflowError) == 0) {
-        throw error_already_set();
-    }
-    PyErr_Clear();
-}
+template <typename CharT>
+using is_std_char_type = any_of<std::is_same<CharT, char>, /* std::string */
+#if defined(PYBIND11_HAS_U8STRING)
+                                std::is_same<CharT, char8_t>, /* std::u8string */
+#endif
+                                std::is_same<CharT, char16_t>, /* std::u16string */
+                                std::is_same<CharT, char32_t>, /* std::u32string */
+                                std::is_same<CharT, wchar_t>   /* std::wstring */
+                                >;
 
 template <typename T>
 struct type_caster<T, enable_if_t<std::is_arithmetic<T>::value && !is_std_char_type<T>::value>> {
@@ -252,36 +138,39 @@ public:
             return false;
         }
 
+#if !defined(PYPY_VERSION)
+        auto index_check = [](PyObject *o) { return PyIndex_Check(o); };
+#else
+        // In PyPy 7.3.3, `PyIndex_Check` is implemented by calling `__index__`,
+        // while CPython only considers the existence of `nb_index`/`__index__`.
+        auto index_check = [](PyObject *o) { return hasattr(o, "__index__"); };
+#endif
+
         if (std::is_floating_point<T>::value) {
-            if (convert || PyFloat_Check(src.ptr()) || PYBIND11_LONG_CHECK(src.ptr())) {
+            if (convert || PyFloat_Check(src.ptr())) {
                 py_value = (py_type) PyFloat_AsDouble(src.ptr());
             } else {
                 return false;
             }
         } else if (PyFloat_Check(src.ptr())
-                   || !(convert || PYBIND11_LONG_CHECK(src.ptr())
-                        || PYBIND11_INDEX_CHECK(src.ptr()))) {
-            // Explicitly reject float → int conversion even in convert mode.
-            // This prevents silent truncation (e.g., 1.9 → 1).
-            // Only int → float conversion is allowed (widening, no precision loss).
-            // Also reject if none of the conversion conditions are met.
+                   || (!convert && !PYBIND11_LONG_CHECK(src.ptr()) && !index_check(src.ptr()))) {
             return false;
         } else {
             handle src_or_index = src;
+            // PyPy: 7.3.7's 3.8 does not implement PyLong_*'s __index__ calls.
+#if PY_VERSION_HEX < 0x03080000 || defined(PYPY_VERSION)
             object index;
-            // PyLong_AsUnsignedLong[Long] never calls __index__, so call PyNumber_Index here.
-            if (std::is_unsigned<py_type>::value && !PYBIND11_LONG_CHECK(src.ptr())
-                && PYBIND11_INDEX_CHECK(src.ptr())) {
+            if (!PYBIND11_LONG_CHECK(src.ptr())) { // So: index_check(src.ptr())
                 index = reinterpret_steal<object>(PyNumber_Index(src.ptr()));
                 if (!index) {
-                    clear_likely_arithmetic_conversion_error();
-                    if (!convert) {
+                    PyErr_Clear();
+                    if (!convert)
                         return false;
-                    }
                 } else {
                     src_or_index = index;
                 }
             }
+#endif
             if (std::is_unsigned<py_type>::value) {
                 py_value = as_unsigned<py_type>(src_or_index.ptr());
             } else { // signed integer:
@@ -291,22 +180,20 @@ public:
             }
         }
 
-        bool py_err = (PyErr_Occurred() != nullptr);
-        if (py_err) {
-            assert(py_value == static_cast<py_type>(-1));
-        }
+        // Python API reported an error
+        bool py_err = py_value == (py_type) -1 && PyErr_Occurred();
 
         // Check to see if the conversion is valid (integers should match exactly)
         // Signed/unsigned checks happen elsewhere
         if (py_err
             || (std::is_integral<T>::value && sizeof(py_type) != sizeof(T)
                 && py_value != (py_type) (T) py_value)) {
-            clear_likely_arithmetic_conversion_error();
+            PyErr_Clear();
             if (py_err && convert && (PyNumber_Check(src.ptr()) != 0)) {
                 auto tmp = reinterpret_steal<object>(std::is_floating_point<T>::value
                                                          ? PyNumber_Float(src.ptr())
                                                          : PyNumber_Long(src.ptr()));
-                clear_likely_arithmetic_conversion_error();
+                PyErr_Clear();
                 return load(tmp, false);
             }
             return false;
@@ -354,12 +241,7 @@ public:
         return PyLong_FromUnsignedLongLong((unsigned long long) src);
     }
 
-    PYBIND11_TYPE_CASTER(
-        T,
-        io_name<std::is_integral<T>::value>("typing.SupportsInt | typing.SupportsIndex",
-                                            "int",
-                                            "typing.SupportsFloat | typing.SupportsIndex",
-                                            "float"));
+    PYBIND11_TYPE_CASTER(T, const_name<std::is_integral<T>::value>("int", "float"));
 };
 
 template <typename T>
@@ -401,10 +283,9 @@ public:
         }
 
         /* Check if this is a C++ type */
-        const auto &bases
-            = all_type_info(reinterpret_cast<PyTypeObject *>(type::handle_of(h).ptr()));
+        const auto &bases = all_type_info((PyTypeObject *) type::handle_of(h).ptr());
         if (bases.size() == 1) { // Only allowing loading from a single-value type
-            value = values_and_holders(get_instance(h.ptr())).begin()->value_ptr();
+            value = values_and_holders(reinterpret_cast<instance *>(h.ptr())).begin()->value_ptr();
             return true;
         }
 
@@ -422,7 +303,7 @@ public:
     template <typename T>
     using cast_op_type = void *&;
     explicit operator void *&() { return value; }
-    static constexpr auto name = const_name(PYBIND11_CAPSULE_TYPE_TYPE_HINT);
+    static constexpr auto name = const_name("capsule");
 
 private:
     void *value = nullptr;
@@ -454,22 +335,15 @@ public:
             if (src.is_none()) {
                 res = 0; // None is implicitly converted to False
             }
-#if defined(PYPY_VERSION) || defined(GRAALVM_PYTHON)
-            // Check that the "__bool__" attr exists
+#if defined(PYPY_VERSION)
+            // On PyPy, check that "__bool__" attr exists
             else if (hasattr(src, PYBIND11_BOOL_ATTR)) {
                 res = PyObject_IsTrue(src.ptr());
-            }
-#elif defined(Py_LIMITED_API)
-            // Same as below through the stable ABI (PyType_GetSlot works on static types since
-            // 3.10).
-            else if (auto *nb_bool
-                     = reinterpret_cast<inquiry>(PyType_GetSlot(Py_TYPE(src.ptr()), Py_nb_bool))) {
-                res = nb_bool(src.ptr());
             }
 #else
             // Alternate approach for CPython: this does the same as the above, but optimized
             // using the CPython API so as to avoid an unneeded attribute lookup.
-            else if (auto *tp_as_number = Py_TYPE(src.ptr())->tp_as_number) {
+            else if (auto *tp_as_number = src.ptr()->ob_type->tp_as_number) {
                 if (PYBIND11_NB_BOOL(tp_as_number)) {
                     res = (*PYBIND11_NB_BOOL(tp_as_number))(src.ptr());
                 }
@@ -490,9 +364,11 @@ public:
 
 private:
     // Test if an object is a NumPy boolean (without fetching the type).
-    static bool is_numpy_bool(handle object) {
+    static inline bool is_numpy_bool(handle object) {
+        const char *type_name = Py_TYPE(object.ptr())->tp_name;
         // Name changed to `numpy.bool` in NumPy 2, `numpy.bool_` is needed for 1.x support
-        return tp_name_is_one_of(Py_TYPE(object.ptr()), {"numpy.bool", "numpy.bool_"});
+        return std::strcmp("numpy.bool", type_name) == 0
+               || std::strcmp("numpy.bool_", type_name) == 0;
     }
 };
 
@@ -519,11 +395,12 @@ struct string_caster {
     static constexpr size_t UTF_N = 8 * sizeof(CharT);
 
     bool load(handle src, bool) {
+        handle load_src = src;
         if (!src) {
             return false;
         }
-        if (!PyUnicode_Check(src.ptr())) {
-            return load_raw(src);
+        if (!PyUnicode_Check(load_src.ptr())) {
+            return load_raw(load_src);
         }
 
         // For UTF-8 we avoid the need for a temporary `bytes` object by using
@@ -531,22 +408,17 @@ struct string_caster {
         if (UTF_N == 8) {
             Py_ssize_t size = -1;
             const auto *buffer
-                = reinterpret_cast<const CharT *>(PyUnicode_AsUTF8AndSize(src.ptr(), &size));
+                = reinterpret_cast<const CharT *>(PyUnicode_AsUTF8AndSize(load_src.ptr(), &size));
             if (!buffer) {
                 PyErr_Clear();
                 return false;
             }
             value = StringType(buffer, static_cast<size_t>(size));
-            if (IsView) {
-                // `src` owns the buffer; keep it alive if inside a bound function,
-                // otherwise the caller is responsible for its lifetime.
-                loader_life_support::try_add_patient(src);
-            }
             return true;
         }
 
         auto utfNbytes
-            = reinterpret_steal<object>(PyUnicode_AsEncodedString(src.ptr(),
+            = reinterpret_steal<object>(PyUnicode_AsEncodedString(load_src.ptr(),
                                                                   UTF_N == 8    ? "utf-8"
                                                                   : UTF_N == 16 ? "utf-16"
                                                                                 : "utf-32",
@@ -558,7 +430,7 @@ struct string_caster {
 
         const auto *buffer
             = reinterpret_cast<const CharT *>(PYBIND11_BYTES_AS_STRING(utfNbytes.ptr()));
-        size_t length = static_cast<size_t>(PYBIND11_BYTES_SIZE(utfNbytes.ptr())) / sizeof(CharT);
+        size_t length = (size_t) PYBIND11_BYTES_SIZE(utfNbytes.ptr()) / sizeof(CharT);
         // Skip BOM for UTF-16/32
         if (UTF_N > 8) {
             buffer++;
@@ -619,9 +491,6 @@ private:
                 pybind11_fail("Unexpected PYBIND11_BYTES_AS_STRING() failure.");
             }
             value = StringType(bytes, (size_t) PYBIND11_BYTES_SIZE(src.ptr()));
-            if (IsView) {
-                loader_life_support::try_add_patient(src);
-            }
             return true;
         }
         if (PyByteArray_Check(src.ptr())) {
@@ -632,9 +501,6 @@ private:
                 pybind11_fail("Unexpected PyByteArray_AsString() failure.");
             }
             value = StringType(bytearray, (size_t) PyByteArray_Size(src.ptr()));
-            if (IsView) {
-                loader_life_support::try_add_patient(src);
-            }
             return true;
         }
 
@@ -809,7 +675,6 @@ public:
     static constexpr auto name = const_name("tuple[")
                                  + ::pybind11::detail::concat(make_caster<Ts>::name...)
                                  + const_name("]");
-    static constexpr bool refers_to_caster = any_of<cast_refers_to_caster<Ts>...>::value;
 
     template <typename T>
     using cast_op_type = type;
@@ -829,19 +694,14 @@ protected:
 
     static constexpr bool load_impl(const sequence &, bool, index_sequence<>) { return true; }
 
-    handle load_item(const sequence &seq, size_t index) {
-        items[index] = accessor_policies::sequence_item::get(seq, index);
-        return items[index];
-    }
-
     template <size_t... Is>
     bool load_impl(const sequence &seq, bool convert, index_sequence<Is...>) {
 #ifdef __cpp_fold_expressions
-        if ((... || !std::get<Is>(subcasters).load(load_item(seq, Is), convert))) {
+        if ((... || !std::get<Is>(subcasters).load(seq[Is], convert))) {
             return false;
         }
 #else
-        for (bool r : {std::get<Is>(subcasters).load(load_item(seq, Is), convert)...}) {
+        for (bool r : {std::get<Is>(subcasters).load(seq[Is], convert)...}) {
             if (!r) {
                 return false;
             }
@@ -856,9 +716,7 @@ protected:
     cast_impl(T &&src, return_value_policy policy, handle parent, index_sequence<Is...>) {
         PYBIND11_WORKAROUND_INCORRECT_MSVC_C4100(src, policy, parent);
         PYBIND11_WORKAROUND_INCORRECT_GCC_UNUSED_BUT_SET_PARAMETER(policy, parent);
-
         std::array<object, size> entries{{reinterpret_steal<object>(
-            // NOLINTNEXTLINE(bugprone-use-after-move)
             make_caster<Ts>::cast(std::get<Is>(std::forward<T>(src)), policy, parent))...}};
         for (const auto &entry : entries) {
             if (!entry) {
@@ -868,14 +726,12 @@ protected:
         tuple result(size);
         int counter = 0;
         for (auto &entry : entries) {
-            tuple_set_item(result.ptr(), counter++, entry.release().ptr());
+            PyTuple_SET_ITEM(result.ptr(), counter++, entry.release().ptr());
         }
         return result.release();
     }
 
     Tuple<make_caster<Ts>...> subcasters;
-    // A subcaster can refer to its item, and the sequence does not necessarily keep it alive.
-    std::array<object, size> items;
 };
 
 template <typename T1, typename T2>
@@ -898,7 +754,6 @@ struct holder_helper {
     static auto get(const T &p) -> decltype(p.get()) { return p.get(); }
 };
 
-// SMART_HOLDER_BAKEIN_FOLLOW_ON: Rewrite comment, with reference to shared_ptr specialization.
 /// Type caster for holder types like std::shared_ptr, etc.
 /// The SFINAE hook is provided to help work around the current lack of support
 /// for smart-pointer interoperability. Please consider it an implementation
@@ -934,21 +789,10 @@ public:
 protected:
     friend class type_caster_generic;
     void check_holder_compat() {
-        // SMART_HOLDER_BAKEIN_FOLLOW_ON: Refine holder compatibility checks.
-        bool inst_has_unique_ptr_holder
-            = (typeinfo->holder_enum_v == holder_enum_t::std_unique_ptr);
-        if (inst_has_unique_ptr_holder) {
+        if (typeinfo->default_holder) {
             throw cast_error("Unable to load a custom holder type from a default-holder instance");
         }
     }
-
-    // The fallback overload always throws; MSVC LTCG then flags this return as unreachable.
-    PYBIND11_WARNING_PUSH
-    PYBIND11_WARNING_DISABLE_MSVC(4702)
-    bool set_foreign_holder(handle src) {
-        return holder_caster_foreign_helpers::set_foreign_holder(src, (type *) value, &holder);
-    }
-    PYBIND11_WARNING_POP
 
     void load_value(value_and_holder &&v_h) {
         if (v_h.holder_constructed()) {
@@ -991,222 +835,10 @@ protected:
     holder_type holder;
 };
 
-template <typename, typename SFINAE = void>
-struct copyable_holder_caster_shared_ptr_with_smart_holder_support_enabled : std::true_type {};
-
-// SMART_HOLDER_BAKEIN_FOLLOW_ON: Refactor copyable_holder_caster to reduce code duplication.
-template <typename type>
-struct copyable_holder_caster<
-    type,
-    std::shared_ptr<type>,
-    enable_if_t<copyable_holder_caster_shared_ptr_with_smart_holder_support_enabled<type>::value>>
-    : public type_caster_base<type> {
-public:
-    using base = type_caster_base<type>;
-    static_assert(std::is_base_of<base, type_caster<type>>::value,
-                  "Holder classes are only supported for custom types");
-    using base::base;
-    using base::cast;
-    using base::typeinfo;
-    using base::value;
-
-    bool load(handle src, bool convert) {
-        if (base::template load_impl<copyable_holder_caster<type, std::shared_ptr<type>>>(
-                src, convert)) {
-            sh_load_helper.maybe_set_python_instance_is_alias(src);
-            return true;
-        }
-        return false;
-    }
-
-    explicit operator std::shared_ptr<type> *() {
-        if (sh_load_helper.was_populated) {
-            pybind11_fail("Passing `std::shared_ptr<T> *` from Python to C++ is not supported "
-                          "(inherently unsafe).");
-        }
-        return std::addressof(shared_ptr_storage);
-    }
-
-    explicit operator std::shared_ptr<type> &() {
-        if (sh_load_helper.was_populated) {
-            shared_ptr_storage = sh_load_helper.load_as_shared_ptr(typeinfo, value);
-        }
-        return shared_ptr_storage;
-    }
-
-    std::weak_ptr<type> potentially_slicing_weak_ptr() {
-        if (sh_load_helper.was_populated) {
-            // Reusing shared_ptr code to minimize code complexity.
-            shared_ptr_storage
-                = sh_load_helper.load_as_shared_ptr(typeinfo,
-                                                    value,
-                                                    /*responsible_parent=*/nullptr,
-                                                    /*force_potentially_slicing_shared_ptr=*/true);
-        }
-        return shared_ptr_storage;
-    }
-
-    static handle
-    cast(const std::shared_ptr<type> &src, return_value_policy policy, handle parent) {
-        const auto *ptr = src.get();
-        typename type_caster_base<type>::cast_sources srcs{ptr};
-        if (srcs.creates_smart_holder()) {
-            return smart_holder_type_caster_support::smart_holder_from_shared_ptr(
-                src, policy, parent, srcs.result);
-        }
-
-        auto *tinfo = srcs.result.tinfo;
-        if (tinfo != nullptr && tinfo->holder_enum_v == holder_enum_t::std_shared_ptr) {
-            return type_caster_base<type>::cast_holder(srcs, &src);
-        }
-
-        if (parent) {
-            return type_caster_generic::cast_non_owning(
-                srcs, return_value_policy::reference_internal, parent);
-        }
-
-        throw cast_error("Unable to convert std::shared_ptr<T> to Python when the bound type "
-                         "does not use std::shared_ptr or py::smart_holder as its holder type");
-    }
-
-    // This function will succeed even if the `responsible_parent` does not own the
-    // wrapped C++ object directly.
-    // It is the responsibility of the caller to ensure that the `responsible_parent`
-    // has a `keep_alive` relationship with the owner of the wrapped C++ object, or
-    // that the wrapped C++ object lives for the duration of the process.
-    static std::shared_ptr<type> shared_ptr_with_responsible_parent(handle responsible_parent) {
-        copyable_holder_caster loader;
-        loader.load(responsible_parent, /*convert=*/false);
-        assert(loader.typeinfo->holder_enum_v == detail::holder_enum_t::smart_holder);
-        return loader.sh_load_helper.load_as_shared_ptr(
-            loader.typeinfo, loader.value, responsible_parent);
-    }
-
-protected:
-    friend class type_caster_generic;
-    void check_holder_compat() {
-        // SMART_HOLDER_BAKEIN_FOLLOW_ON: Refine holder compatibility checks.
-        bool inst_has_unique_ptr_holder
-            = (typeinfo->holder_enum_v == holder_enum_t::std_unique_ptr);
-        if (inst_has_unique_ptr_holder) {
-            throw cast_error("Unable to load a custom holder type from a default-holder instance");
-        }
-    }
-
-    bool set_foreign_holder(handle src) {
-        return holder_caster_foreign_helpers::set_foreign_holder(
-            src, (type *) value, &shared_ptr_storage);
-    }
-
-    void load_value(value_and_holder &&v_h) {
-        if (typeinfo->holder_enum_v == detail::holder_enum_t::smart_holder) {
-            sh_load_helper.loaded_v_h = v_h;
-            sh_load_helper.was_populated = true;
-            value = sh_load_helper.get_void_ptr_or_nullptr();
-            return;
-        }
-        if (v_h.holder_constructed()) {
-            value = v_h.value_ptr();
-            // The holder can be a copy of a shared_ptr to an offset base (#4365), so only
-            // its ownership is used.
-            shared_ptr_storage = std::shared_ptr<type>(
-                v_h.template holder<std::shared_ptr<type>>(), static_cast<type *>(value));
-            return;
-        }
-        throw cast_error("Unable to cast from non-held to held instance (T& to Holder<T>) "
-#if !defined(PYBIND11_DETAILED_ERROR_MESSAGES)
-                         "(#define PYBIND11_DETAILED_ERROR_MESSAGES or compile in debug mode for "
-                         "type information)");
-#else
-                         "of type '"
-                         + type_id<std::shared_ptr<type>>() + "''");
-#endif
-    }
-
-    template <typename T = std::shared_ptr<type>,
-              detail::enable_if_t<!std::is_constructible<T, const T &, type *>::value, int> = 0>
-    bool try_implicit_casts(handle, bool) {
-        return false;
-    }
-
-    template <typename T = std::shared_ptr<type>,
-              detail::enable_if_t<std::is_constructible<T, const T &, type *>::value, int> = 0>
-    bool try_implicit_casts(handle src, bool convert) {
-        for (auto &cast : typeinfo->implicit_casts) {
-            copyable_holder_caster sub_caster(*cast.first);
-            if (sub_caster.load(src, convert)) {
-                value = cast.second(sub_caster.value);
-                if (typeinfo->holder_enum_v == detail::holder_enum_t::smart_holder) {
-                    sh_load_helper.loaded_v_h = sub_caster.sh_load_helper.loaded_v_h;
-                    sh_load_helper.was_populated = true;
-                } else {
-                    shared_ptr_storage
-                        = std::shared_ptr<type>(sub_caster.shared_ptr_storage, (type *) value);
-                }
-                return true;
-            }
-        }
-        return false;
-    }
-
-    static bool try_direct_conversions(handle) { return false; }
-
-    smart_holder_type_caster_support::load_helper<remove_cv_t<type>> sh_load_helper; // Const2Mutbl
-    std::shared_ptr<type> shared_ptr_storage;
-};
-
 /// Specialize for the common std::shared_ptr, so users don't need to
 template <typename T>
 class type_caster<std::shared_ptr<T>> : public copyable_holder_caster<T, std::shared_ptr<T>> {};
 
-PYBIND11_NAMESPACE_END(detail)
-
-/// Return a std::shared_ptr with the SAME CONTROL BLOCK as the std::shared_ptr owned by the
-/// class_ holder. For class_-wrapped types with trampolines, the returned std::shared_ptr
-/// does NOT keep any derived Python objects alive (see issue #1333).
-///
-/// For class_-wrapped types using std::shared_ptr as the holder, the following expressions
-/// produce equivalent results (see tests/test_potentially_slicing_weak_ptr.cpp,py):
-///
-///     - obj.cast<std::shared_ptr<T>>()
-///     - py::potentially_slicing_weak_ptr<T>(obj).lock()
-///
-/// For class_-wrapped types with trampolines and using py::smart_holder, obj.cast<>()
-/// produces a std::shared_ptr that keeps any derived Python objects alive for its own lifetime,
-/// but this is achieved by introducing a std::shared_ptr control block that is independent of
-/// the one owned by the py::smart_holder. This can lead to surprising std::weak_ptr behavior
-/// (see issue #5623). An easy solution is to use py::potentially_slicing_weak_ptr<>(obj),
-/// as exercised in tests/test_potentially_slicing_weak_ptr.cpp,py (look for
-/// "set_wp_potentially_slicing"). Note, however, that this reintroduces the inheritance
-/// slicing issue (see issue #1333). The ideal — but usually more involved — solution is to use
-/// a Python weakref to the derived Python object, instead of a C++ base-class std::weak_ptr.
-///
-/// It is not possible (at least no known approach exists at the time of this writing) to
-/// simultaneously achieve both desirable properties:
-///
-///     - the same std::shared_ptr control block as the class_ holder
-///     - automatic lifetime extension of any derived Python objects
-///
-/// The reason is that this would introduce a reference cycle that cannot be garbage collected:
-///
-///     - the derived Python object owns the class_ holder
-///     - the class_ holder owns the std::shared_ptr
-///     - the std::shared_ptr would own a reference to the derived Python object,
-///       completing the cycle
-template <typename T>
-std::weak_ptr<T> potentially_slicing_weak_ptr(handle obj) {
-    detail::make_caster<std::shared_ptr<T>> caster;
-    if (caster.load(obj, /*convert=*/true)) {
-        return caster.potentially_slicing_weak_ptr();
-    }
-    throw type_error("\"" + detail::obj_class_name(obj.ptr())
-                     + "\" object is not convertible to std::weak_ptr<T> (with T = " + type_id<T>()
-                     + ")");
-}
-
-PYBIND11_NAMESPACE_BEGIN(detail)
-
-// SMART_HOLDER_BAKEIN_FOLLOW_ON: Rewrite comment, with reference to unique_ptr specialization.
 /// Type caster for holder types like std::unique_ptr.
 /// Please consider the SFINAE hook an implementation detail, as explained
 /// in the comment for the copyable_holder_caster.
@@ -1222,141 +854,6 @@ struct move_only_holder_caster {
     static constexpr auto name = type_caster_base<type>::name;
 };
 
-template <typename, typename SFINAE = void>
-struct move_only_holder_caster_unique_ptr_with_smart_holder_support_enabled : std::true_type {};
-
-// SMART_HOLDER_BAKEIN_FOLLOW_ON: Refactor move_only_holder_caster to reduce code duplication.
-template <typename type, typename deleter>
-struct move_only_holder_caster<
-    type,
-    std::unique_ptr<type, deleter>,
-    enable_if_t<move_only_holder_caster_unique_ptr_with_smart_holder_support_enabled<type>::value>>
-    : public type_caster_base<type> {
-public:
-    using base = type_caster_base<type>;
-    static_assert(std::is_base_of<base, type_caster<type>>::value,
-                  "Holder classes are only supported for custom types");
-    using base::base;
-    using base::cast;
-    using base::typeinfo;
-    using base::value;
-
-    static handle
-    cast(std::unique_ptr<type, deleter> &&src, return_value_policy policy, handle parent) {
-        auto *ptr = src.get();
-        typename type_caster_base<type>::cast_sources srcs{ptr};
-        if (srcs.creates_smart_holder()) {
-            return smart_holder_type_caster_support::smart_holder_from_unique_ptr(
-                std::move(src), policy, parent, srcs.result);
-        }
-        return type_caster_base<type>::cast_holder(srcs, &src);
-    }
-
-    static handle
-    cast(const std::unique_ptr<type, deleter> &src, return_value_policy policy, handle parent) {
-        if (!src) {
-            return none().release();
-        }
-        if (policy == return_value_policy::automatic) {
-            policy = return_value_policy::reference_internal;
-        }
-        if (policy != return_value_policy::reference_internal) {
-            throw cast_error("Invalid return_value_policy for const unique_ptr&");
-        }
-        return type_caster_base<type>::cast(src.get(), policy, parent);
-    }
-
-    bool load(handle src, bool convert) {
-        if (base::template load_impl<
-                move_only_holder_caster<type, std::unique_ptr<type, deleter>>>(src, convert)) {
-            sh_load_helper.maybe_set_python_instance_is_alias(src);
-            return true;
-        }
-        return false;
-    }
-
-    bool set_foreign_holder(handle) {
-        throw cast_error("Foreign instance cannot be converted to std::unique_ptr "
-                         "because we don't know how to make it relinquish "
-                         "ownership");
-    }
-
-    void load_value(value_and_holder &&v_h) {
-        if (typeinfo->holder_enum_v == detail::holder_enum_t::smart_holder) {
-            sh_load_helper.loaded_v_h = v_h;
-            sh_load_helper.loaded_v_h.type = typeinfo;
-            sh_load_helper.was_populated = true;
-            value = sh_load_helper.get_void_ptr_or_nullptr();
-            return;
-        }
-        pybind11_fail("Passing `std::unique_ptr<T>` from Python to C++ requires `py::class_<T, "
-                      "py::smart_holder>` (with T = "
-                      + clean_type_id(typeinfo->cpptype->name()) + ")");
-    }
-
-    template <typename T_>
-    using cast_op_type
-        = conditional_t<std::is_same<typename std::remove_volatile<T_>::type,
-                                     const std::unique_ptr<type, deleter> &>::value
-                            || std::is_same<typename std::remove_volatile<T_>::type,
-                                            const std::unique_ptr<const type, deleter> &>::value,
-                        const std::unique_ptr<type, deleter> &,
-                        std::unique_ptr<type, deleter>>;
-
-    explicit operator std::unique_ptr<type, deleter>() {
-        if (typeinfo->holder_enum_v == detail::holder_enum_t::smart_holder) {
-            return sh_load_helper.template load_as_unique_ptr<deleter>(typeinfo, value);
-        }
-        pybind11_fail("Expected to be UNREACHABLE: " __FILE__ ":" PYBIND11_TOSTRING(__LINE__));
-    }
-
-    explicit operator const std::unique_ptr<type, deleter> &() {
-        if (typeinfo->holder_enum_v == detail::holder_enum_t::smart_holder) {
-            // Get shared_ptr to ensure that the Python object is not disowned elsewhere.
-            shared_ptr_storage = sh_load_helper.load_as_shared_ptr(typeinfo, value);
-            // Build a temporary unique_ptr that is meant to never expire.
-            unique_ptr_storage = std::shared_ptr<std::unique_ptr<type, deleter>>(
-                new std::unique_ptr<type, deleter>{
-                    sh_load_helper.template load_as_const_unique_ptr<deleter>(
-                        typeinfo, shared_ptr_storage.get())},
-                [](std::unique_ptr<type, deleter> *ptr) {
-                    if (!ptr) {
-                        pybind11_fail("FATAL: `const std::unique_ptr<T, D> &` was disowned "
-                                      "(EXPECT UNDEFINED BEHAVIOR).");
-                    }
-                    (void) ptr->release();
-                    delete ptr;
-                });
-            return *unique_ptr_storage;
-        }
-        pybind11_fail("Expected to be UNREACHABLE: " __FILE__ ":" PYBIND11_TOSTRING(__LINE__));
-    }
-
-    bool try_implicit_casts(handle src, bool convert) {
-        for (auto &cast : typeinfo->implicit_casts) {
-            move_only_holder_caster sub_caster(*cast.first);
-            if (sub_caster.load(src, convert)) {
-                value = cast.second(sub_caster.value);
-                if (typeinfo->holder_enum_v == detail::holder_enum_t::smart_holder) {
-                    sh_load_helper.loaded_v_h = sub_caster.sh_load_helper.loaded_v_h;
-                    sh_load_helper.was_populated = true;
-                } else {
-                    pybind11_fail("Expected to be UNREACHABLE: " __FILE__
-                                  ":" PYBIND11_TOSTRING(__LINE__));
-                }
-                return true;
-            }
-        }
-        return false;
-    }
-
-    static bool try_direct_conversions(handle) { return false; }
-
-    smart_holder_type_caster_support::load_helper<remove_cv_t<type>> sh_load_helper; // Const2Mutbl
-    std::shared_ptr<type> shared_ptr_storage; // Serves as a pseudo lock.
-    std::shared_ptr<std::unique_ptr<type, deleter>> unique_ptr_storage;
-};
-
 template <typename type, typename deleter>
 class type_caster<std::unique_ptr<type, deleter>>
     : public move_only_holder_caster<type, std::unique_ptr<type, deleter>> {};
@@ -1366,20 +863,18 @@ using type_caster_holder = conditional_t<is_copy_constructible<holder_type>::val
                                          copyable_holder_caster<type, holder_type>,
                                          move_only_holder_caster<type, holder_type>>;
 
-template <bool Value = false>
-struct always_construct_holder_value {
+template <typename T, bool Value = false>
+struct always_construct_holder {
     static constexpr bool value = Value;
 };
-
-template <typename T, bool Value = false>
-struct always_construct_holder : always_construct_holder_value<Value> {};
 
 /// Create a specialization for custom holder types (silently ignores std::shared_ptr)
 #define PYBIND11_DECLARE_HOLDER_TYPE(type, holder_type, ...)                                      \
     PYBIND11_NAMESPACE_BEGIN(PYBIND11_NAMESPACE)                                                  \
     namespace detail {                                                                            \
     template <typename type>                                                                      \
-    struct always_construct_holder<holder_type> : always_construct_holder_value<__VA_ARGS__> {};  \
+    struct always_construct_holder<holder_type> : always_construct_holder<void, ##__VA_ARGS__> {  \
+    };                                                                                            \
     template <typename type>                                                                      \
     class type_caster<holder_type, enable_if_t<!is_shared_ptr<holder_type>::value>>               \
         : public type_caster_holder<type, holder_type> {};                                        \
@@ -1390,13 +885,9 @@ struct always_construct_holder : always_construct_holder_value<Value> {};
 template <typename base, typename holder>
 struct is_holder_type
     : std::is_base_of<detail::type_caster_holder<base, holder>, detail::type_caster<holder>> {};
-
-// Specializations for always-supported holders:
+// Specialization for always-supported unique_ptr holders:
 template <typename base, typename deleter>
 struct is_holder_type<base, std::unique_ptr<base, deleter>> : std::true_type {};
-
-template <typename base>
-struct is_holder_type<base, smart_holder> : std::true_type {};
 
 #ifdef PYBIND11_DISABLE_HANDLE_TYPE_NAME_DEFAULT_IMPLEMENTATION // See PR #4888
 
@@ -1427,7 +918,7 @@ struct handle_type_name<dict> {
 };
 template <>
 struct handle_type_name<anyset> {
-    static constexpr auto name = const_name("set | frozenset");
+    static constexpr auto name = const_name("Union[set, frozenset]");
 };
 template <>
 struct handle_type_name<set> {
@@ -1455,7 +946,7 @@ struct handle_type_name<bytes> {
 };
 template <>
 struct handle_type_name<buffer> {
-    static constexpr auto name = const_name(PYBIND11_BUFFER_TYPE_HINT);
+    static constexpr auto name = const_name("Buffer");
 };
 template <>
 struct handle_type_name<int_> {
@@ -1463,11 +954,11 @@ struct handle_type_name<int_> {
 };
 template <>
 struct handle_type_name<iterable> {
-    static constexpr auto name = const_name("collections.abc.Iterable");
+    static constexpr auto name = const_name("Iterable");
 };
 template <>
 struct handle_type_name<iterator> {
-    static constexpr auto name = const_name("collections.abc.Iterator");
+    static constexpr auto name = const_name("Iterator");
 };
 template <>
 struct handle_type_name<float_> {
@@ -1475,7 +966,7 @@ struct handle_type_name<float_> {
 };
 template <>
 struct handle_type_name<function> {
-    static constexpr auto name = const_name("collections.abc.Callable");
+    static constexpr auto name = const_name("Callable");
 };
 template <>
 struct handle_type_name<handle> {
@@ -1487,7 +978,7 @@ struct handle_type_name<none> {
 };
 template <>
 struct handle_type_name<sequence> {
-    static constexpr auto name = const_name("collections.abc.Sequence");
+    static constexpr auto name = const_name("Sequence");
 };
 template <>
 struct handle_type_name<bytearray> {
@@ -1507,7 +998,7 @@ struct handle_type_name<type> {
 };
 template <>
 struct handle_type_name<capsule> {
-    static constexpr auto name = const_name(PYBIND11_CAPSULE_TYPE_TYPE_HINT);
+    static constexpr auto name = const_name("capsule");
 };
 template <>
 struct handle_type_name<ellipsis> {
@@ -1515,26 +1006,15 @@ struct handle_type_name<ellipsis> {
 };
 template <>
 struct handle_type_name<weakref> {
-    static constexpr auto name = const_name("weakref.ReferenceType");
+    static constexpr auto name = const_name("weakref");
 };
-// args/Args/kwargs/KWArgs have name as well as typehint included
 template <>
 struct handle_type_name<args> {
-    static constexpr auto name = io_name("*args", "tuple");
-};
-template <typename T>
-struct handle_type_name<Args<T>> {
-    static constexpr auto name
-        = io_name("*args: ", "tuple[") + make_caster<T>::name + io_name("", ", ...]");
+    static constexpr auto name = const_name("*args");
 };
 template <>
 struct handle_type_name<kwargs> {
-    static constexpr auto name = io_name("**kwargs", "dict[str, typing.Any]");
-};
-template <typename T>
-struct handle_type_name<KWArgs<T>> {
-    static constexpr auto name
-        = io_name("**kwargs: ", "dict[str, ") + make_caster<T>::name + io_name("", "]");
+    static constexpr auto name = const_name("**kwargs");
 };
 template <>
 struct handle_type_name<obj_attr_accessor> {
@@ -1595,21 +1075,6 @@ struct pyobject_caster {
 template <typename T>
 class type_caster<T, enable_if_t<is_pyobject<T>::value>> : public pyobject_caster<T> {};
 
-template <>
-class type_caster<float_> : public pyobject_caster<float_> {
-public:
-    bool load(handle src, bool /* convert */) {
-        if (isinstance<float_>(src)) {
-            value = reinterpret_borrow<float_>(src);
-        } else if (isinstance<int_>(src)) {
-            value = float_(reinterpret_borrow<int_>(src));
-        } else {
-            return false;
-        }
-        return true;
-    }
-};
-
 // Our conditions for enabling moving are quite restrictive:
 // At compile time:
 // - T needs to be a non-const, non-pointer, non-reference type
@@ -1656,16 +1121,6 @@ using cast_is_temporary_value_reference
     = bool_constant<(std::is_reference<type>::value || std::is_pointer<type>::value)
                     && !std::is_base_of<type_caster_generic, make_caster<type>>::value
                     && !std::is_same<intrinsic_t<type>, void>::value>;
-
-// Detect whether the result of a cast to `T` refers to data that the type_caster owns. The
-// type_caster must then stay alive for as long as the result is in use. This is the case for
-// `cast_is_temporary_value_reference`, and for a type_caster that has a
-// `static constexpr bool refers_to_caster = true` member. A type_caster needs that member if
-// it returns, by value, a type that does not own its data (a container of pointers, a span).
-template <typename T, typename SFINAE>
-struct cast_refers_to_caster : cast_is_temporary_value_reference<T> {};
-template <typename T>
-struct cast_refers_to_caster<T, enable_if_t<make_caster<T>::refers_to_caster>> : std::true_type {};
 
 // When a value returned from a C++ function is being cast back to Python, we almost always want to
 // force `policy = move`, regardless of the return value policy the function/method was declared
@@ -1720,20 +1175,12 @@ PYBIND11_NAMESPACE_END(detail)
 template <typename T,
           detail::enable_if_t<!detail::is_pyobject<T>::value
                                   && !detail::is_same_ignoring_cvref<T, PyObject *>::value,
-                              int> = 0>
+                              int>
+          = 0>
 T cast(const handle &handle) {
     using namespace detail;
-    constexpr bool is_enum_cast = type_uses_type_caster_enum_type<intrinsic_t<T>>::value;
-    static_assert(!cast_is_temporary_value_reference<T>::value || is_enum_cast,
+    static_assert(!cast_is_temporary_value_reference<T>::value,
                   "Unable to cast type to reference: value is local to type caster");
-#ifndef NDEBUG
-    if (is_enum_cast && cast_is_temporary_value_reference<T>::value) {
-        if (detail::global_internals_native_enum_type_map_contains(
-                std::type_index(typeid(intrinsic_t<T>)))) {
-            pybind11_fail("Unable to cast native enum type to reference");
-        }
-    }
-#endif
     return cast_op<T>(load_type<T>(handle));
 }
 
@@ -1755,7 +1202,8 @@ template <typename T,
           typename Handle,
           detail::enable_if_t<detail::is_same_ignoring_cvref<T, PyObject *>::value
                                   && detail::is_same_ignoring_cvref<Handle, handle>::value,
-                              int> = 0>
+                              int>
+          = 0>
 T cast(Handle &&handle) {
     return handle.inc_ref().ptr();
 }
@@ -1764,20 +1212,11 @@ template <typename T,
           typename Object,
           detail::enable_if_t<detail::is_same_ignoring_cvref<T, PyObject *>::value
                                   && detail::is_same_ignoring_cvref<Object, object>::value,
-                              int> = 0>
+                              int>
+          = 0>
 T cast(Object &&obj) {
     return obj.release().ptr();
 }
-
-PYBIND11_NAMESPACE_BEGIN(detail)
-// Not a template, so the throw code is not instantiated for each cast<T>.
-[[noreturn]] PYBIND11_NOINLINE void throw_null_cast_result() {
-    if (PyErr_Occurred()) {
-        throw error_already_set();
-    }
-    throw cast_error("Unable to convert C++ object to Python object");
-}
-PYBIND11_NAMESPACE_END(detail)
 
 // C++ type -> py::object
 template <typename T, detail::enable_if_t<!detail::is_pyobject<T>::value, int> = 0>
@@ -1794,12 +1233,8 @@ object cast(T &&value,
                  : std::is_lvalue_reference<T>::value ? return_value_policy::copy
                                                       : return_value_policy::move;
     }
-    auto result = reinterpret_steal<object>(
+    return reinterpret_steal<object>(
         detail::make_caster<T>::cast(std::forward<T>(value), policy, parent));
-    if (!result) {
-        detail::throw_null_cast_result();
-    }
-    return result;
 }
 
 template <typename T>
@@ -1880,40 +1315,10 @@ inline void object::cast() && {
 
 PYBIND11_NAMESPACE_BEGIN(detail)
 
-// forward declaration (definition in pybind11.h)
-template <typename T>
-std::string generate_type_signature();
-
 // Declared in pytypes.h:
 template <typename T, enable_if_t<!is_pyobject<T>::value, int>>
 object object_or_cast(T &&o) {
     return pybind11::cast(std::forward<T>(o));
-}
-
-// Declared in pytypes.h:
-// Implemented here so that make_caster<T> can be used.
-template <typename D>
-template <typename T>
-str_attr_accessor object_api<D>::attr_with_type_hint(const char *key) const {
-#if !defined(__cpp_inline_variables)
-    static_assert(always_false<T>::value,
-                  "C++17 feature __cpp_inline_variables not available: "
-                  "https://en.cppreference.com/w/cpp/language/static#Static_data_members");
-#endif
-    object ann = annotations();
-    if (ann.contains(key)) {
-        throw std::runtime_error("__annotations__[\"" + std::string(key) + "\"] was set already.");
-    }
-
-    ann[key] = generate_type_signature<T>();
-    return {derived(), key};
-}
-
-template <typename D>
-template <typename T>
-obj_attr_accessor object_api<D>::attr_with_type_hint(handle key) const {
-    (void) attr_with_type_hint<T>(key.cast<std::string>().c_str());
-    return {derived(), reinterpret_borrow<object>(key)};
 }
 
 // Placeholder type for the unneeded (and dead code) static variable in the
@@ -1960,13 +1365,6 @@ enable_if_t<detail::none_of<cast_is_temporary_value_reference<T>,
                             std::is_void<T>>::value,
             T>
 cast_safe(object &&o) {
-    // A registered type returned by value is copied or moved before this frame ends.
-    // Preserve an enclosing frame, and never shorten the lifetime of borrowed results.
-    if (std::is_base_of<type_caster_generic, make_caster<T>>::value && !std::is_reference<T>::value
-        && !std::is_pointer<T>::value && !loader_life_support::is_active()) {
-        loader_life_support life_support;
-        return pybind11::cast<T>(std::move(o));
-    }
     return pybind11::cast<T>(std::move(o));
 }
 
@@ -1988,20 +1386,13 @@ inline cast_error cast_error_unable_to_convert_call_arg(const std::string &name,
 }
 #endif
 
-namespace typing {
-template <typename... Types>
-class Tuple : public tuple {
-    using tuple::tuple;
-};
-} // namespace typing
-
 template <return_value_policy policy = return_value_policy::automatic_reference>
-typing::Tuple<> make_tuple() {
+tuple make_tuple() {
     return tuple(0);
 }
 
 template <return_value_policy policy = return_value_policy::automatic_reference, typename... Args>
-typing::Tuple<Args...> make_tuple(Args &&...args_) {
+tuple make_tuple(Args &&...args_) {
     constexpr size_t size = sizeof...(Args);
     std::array<object, size> args{{reinterpret_steal<object>(
         detail::make_caster<Args>::cast(std::forward<Args>(args_), policy, nullptr))...}};
@@ -2018,14 +1409,9 @@ typing::Tuple<Args...> make_tuple(Args &&...args_) {
     tuple result(size);
     int counter = 0;
     for (auto &arg_value : args) {
-        detail::tuple_set_item(result.ptr(), counter++, arg_value.release().ptr());
+        PyTuple_SET_ITEM(result.ptr(), counter++, arg_value.release().ptr());
     }
-    PYBIND11_WARNING_PUSH
-#ifdef PYBIND11_DETECTED_CLANG_WITH_MISLEADING_CALL_STD_MOVE_EXPLICITLY_WARNING
-    PYBIND11_WARNING_DISABLE_CLANG("-Wreturn-std-move")
-#endif
     return result;
-    PYBIND11_WARNING_POP
 }
 
 /// \ingroup annotations
@@ -2117,7 +1503,7 @@ struct kw_only {};
 
 /// \ingroup annotations
 /// Annotation indicating that all previous arguments are positional-only; the is the equivalent of
-/// an unnamed '/' argument
+/// an unnamed '/' argument (in Python 3.8)
 struct pos_only {};
 
 template <typename T>
@@ -2125,8 +1511,9 @@ arg_v arg::operator=(T &&value) const {
     return {*this, std::forward<T>(value)};
 }
 
+/// Alias for backward compatibility -- to be removed in version 2.0
 template <typename /*unused*/>
-using arg_t PYBIND11_DEPRECATED("Use py::arg_v instead") = arg_v;
+using arg_t = arg_v;
 
 inline namespace literals {
 /** \rst
@@ -2153,9 +1540,6 @@ using is_pos_only = std::is_same<intrinsic_t<T>, pos_only>;
 // forward declaration (definition in attr.h)
 struct function_record;
 
-/// Inline size chosen mostly arbitrarily.
-constexpr std::size_t arg_vector_small_size = 6;
-
 /// Internal data associated with a single function call
 struct function_call {
     function_call(const function_record &f, handle p); // Implementation in attr.h
@@ -2164,10 +1548,10 @@ struct function_call {
     const function_record &func;
 
     /// Arguments passed to the function:
-    argument_vector<arg_vector_small_size> args;
+    std::vector<handle> args;
 
     /// The `convert` value the arguments should be loaded with
-    args_convert_vector<arg_vector_small_size> args_convert;
+    std::vector<bool> args_convert;
 
     /// Extra references for the optional `py::args` and/or `py::kwargs` arguments (which, if
     /// present, are also in `args` but without a reference).
@@ -2180,24 +1564,15 @@ struct function_call {
     handle init_self;
 };
 
-// See PR #5396 for the discussion that led to this
-template <typename Base, typename Derived, typename = void>
-struct is_same_or_base_of : std::is_same<Base, Derived> {};
-
-// Only evaluate is_base_of if Derived is complete.
-// is_base_of raises a compiler error if Derived is incomplete.
-template <typename Base, typename Derived>
-struct is_same_or_base_of<Base, Derived, decltype(void(sizeof(Derived)))>
-    : any_of<std::is_same<Base, Derived>, std::is_base_of<Base, Derived>> {};
-
 /// Helper class which loads arguments for C++ functions called from Python
 template <typename... Args>
 class argument_loader {
     using indices = make_index_sequence<sizeof...(Args)>;
+
     template <typename Arg>
-    using argument_is_args = is_same_or_base_of<args, intrinsic_t<Arg>>;
+    using argument_is_args = std::is_same<intrinsic_t<Arg>, args>;
     template <typename Arg>
-    using argument_is_kwargs = is_same_or_base_of<kwargs, intrinsic_t<Arg>>;
+    using argument_is_kwargs = std::is_same<intrinsic_t<Arg>, kwargs>;
     // Get kwargs argument position, or -1 if not present:
     static constexpr auto kwargs_pos = constexpr_last<argument_is_kwargs, Args...>();
 
@@ -2218,17 +1593,17 @@ public:
 
     bool load_args(function_call &call) { return load_impl_sequence(call, indices{}); }
 
-    template <typename Return, typename Guard, typename Func, typename Precall>
+    template <typename Return, typename Guard, typename Func>
     // NOLINTNEXTLINE(readability-const-return-type)
-    enable_if_t<!std::is_void<Return>::value, Return> call(Func &&f, Precall &&precall) && {
-        return std::move(*this).template call_impl<remove_cv_t<Return>, Guard>(
-            std::forward<Func>(f), std::forward<Precall>(precall), indices{});
+    enable_if_t<!std::is_void<Return>::value, Return> call(Func &&f) && {
+        return std::move(*this).template call_impl<remove_cv_t<Return>>(
+            std::forward<Func>(f), indices{}, Guard{});
     }
 
-    template <typename Return, typename Guard, typename Func, typename Precall>
-    enable_if_t<std::is_void<Return>::value, void_type> call(Func &&f, Precall &&precall) && {
-        std::move(*this).template call_impl<remove_cv_t<Return>, Guard>(
-            std::forward<Func>(f), std::forward<Precall>(precall), indices{});
+    template <typename Return, typename Guard, typename Func>
+    enable_if_t<std::is_void<Return>::value, void_type> call(Func &&f) && {
+        std::move(*this).template call_impl<remove_cv_t<Return>>(
+            std::forward<Func>(f), indices{}, Guard{});
         return void_type();
     }
 
@@ -2237,11 +1612,6 @@ private:
 
     template <size_t... Is>
     bool load_impl_sequence(function_call &call, index_sequence<Is...>) {
-        PYBIND11_WARNING_PUSH
-#if !defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 13
-        // Work around a GCC -Warray-bounds false positive in argument_vector usage.
-        PYBIND11_WARNING_DISABLE_GCC("-Warray-bounds")
-#endif
 #ifdef __cpp_fold_expressions
         if ((... || !std::get<Is>(argcasters).load(call.args[Is], call.args_convert[Is]))) {
             return false;
@@ -2253,136 +1623,97 @@ private:
             }
         }
 #endif
-        PYBIND11_WARNING_POP
         return true;
     }
 
-    template <typename Return, typename Guard, typename Func, typename Precall, size_t... Is>
-    Return call_impl(Func &&f, Precall &&precall, index_sequence<Is...>) && {
-        // Func provides function_ref::invoke_with_guard, whose typed parameters finish conversion
-        // before precall. Direct casts and returns preserve copy elision (see issue #6142).
-        return std::forward<Func>(f).template invoke_with_guard<Guard>(
-            std::forward<Precall>(precall), cast_op<Args>(std::move(std::get<Is>(argcasters)))...);
+    template <typename Return, typename Func, size_t... Is, typename Guard>
+    Return call_impl(Func &&f, index_sequence<Is...>, Guard &&) && {
+        return std::forward<Func>(f)(cast_op<Args>(std::move(std::get<Is>(argcasters)))...);
     }
 
     std::tuple<make_caster<Args>...> argcasters;
 };
 
-// [workaround(intel)] Separate function required here
-// We need to put this into a separate function because the Intel compiler
-// fails to compile enable_if_t<!all_of<is_positional<Args>...>::value>
-// (tested with ICC 2021.1 Beta 20200827).
-template <typename... Args>
-constexpr bool args_has_keyword_or_ds() {
-    return any_of<is_keyword_or_ds<Args>...>::value;
-}
-
-/// Helper class which collects positional, keyword, * and ** arguments for a Python function call
+/// Helper class which collects only positional arguments for a Python function call.
+/// A fancier version below can collect any argument, but this one is optimal for simple calls.
 template <return_value_policy policy>
-class unpacking_collector {
+class simple_collector {
 public:
     template <typename... Ts>
-    explicit unpacking_collector(Ts &&...values)
-        : m_names(reinterpret_steal<tuple>(
-              handle())) // initialize to null to avoid useless allocation of 0-length tuple
-    {
-        /*
-        Python can sometimes utilize an extra space before the arguments to prepend `self`.
-        This is important enough that there is a special flag for it:
-        PY_VECTORCALL_ARGUMENTS_OFFSET.
-        All we have to do is allocate an extra space at the beginning of this array, and set the
-        flag. Note that the extra space is not passed directly in to vectorcall.
-        */
-        m_args.reserve(sizeof...(values) + 1);
-        m_args.push_back_null();
+    explicit simple_collector(Ts &&...values)
+        : m_args(pybind11::make_tuple<policy>(std::forward<Ts>(values)...)) {}
 
-        if (args_has_keyword_or_ds<Ts...>()) {
-            list names_list;
+    const tuple &args() const & { return m_args; }
+    dict kwargs() const { return {}; }
 
-            // collect_arguments guarantees this can't be constructed with kwargs before the last
-            // positional so we don't need to worry about Ts... being in anything but normal python
-            // order.
-            using expander = int[];
-            (void) expander{0, (process(names_list, std::forward<Ts>(values)), 0)...};
-
-            m_names = reinterpret_steal<tuple>(PyList_AsTuple(names_list.ptr()));
-        } else {
-            auto not_used
-                = reinterpret_steal<list>(handle()); // initialize as null (to avoid an allocation)
-
-            using expander = int[];
-            (void) expander{0, (process(not_used, std::forward<Ts>(values)), 0)...};
-        }
-    }
+    tuple args() && { return std::move(m_args); }
 
     /// Call a Python function and pass the collected arguments
     object call(PyObject *ptr) const {
-        size_t nargs = m_args.size() - 1; // -1 for PY_VECTORCALL_ARGUMENTS_OFFSET (see ctor)
-        if (m_names) {
-            nargs -= m_names.size();
-        }
-        PyObject *result = PyObject_Vectorcall(
-            ptr, m_args.data() + 1, nargs | PY_VECTORCALL_ARGUMENTS_OFFSET, m_names.ptr());
+        PyObject *result = PyObject_CallObject(ptr, m_args.ptr());
         if (!result) {
             throw error_already_set();
         }
         return reinterpret_steal<object>(result);
     }
 
-    tuple args() const {
-        size_t nargs = m_args.size() - 1; // -1 for PY_VECTORCALL_ARGUMENTS_OFFSET (see ctor)
-        if (m_names) {
-            nargs -= m_names.size();
-        }
-        tuple val(nargs);
-        for (size_t i = 0; i < nargs; ++i) {
-            // +1 for PY_VECTORCALL_ARGUMENTS_OFFSET (see ctor)
-            val[i] = reinterpret_borrow<object>(m_args[i + 1]);
-        }
-        return val;
+private:
+    tuple m_args;
+};
+
+/// Helper class which collects positional, keyword, * and ** arguments for a Python function call
+template <return_value_policy policy>
+class unpacking_collector {
+public:
+    template <typename... Ts>
+    explicit unpacking_collector(Ts &&...values) {
+        // Tuples aren't (easily) resizable so a list is needed for collection,
+        // but the actual function call strictly requires a tuple.
+        auto args_list = list();
+        using expander = int[];
+        (void) expander{0, (process(args_list, std::forward<Ts>(values)), 0)...};
+
+        m_args = std::move(args_list);
     }
 
-    dict kwargs() const {
-        dict val;
-        if (m_names) {
-            size_t offset = m_args.size() - m_names.size();
-            for (size_t i = 0; i < m_names.size(); ++i, ++offset) {
-                val[m_names[i]] = reinterpret_borrow<object>(m_args[offset]);
-            }
+    const tuple &args() const & { return m_args; }
+    const dict &kwargs() const & { return m_kwargs; }
+
+    tuple args() && { return std::move(m_args); }
+    dict kwargs() && { return std::move(m_kwargs); }
+
+    /// Call a Python function and pass the collected arguments
+    object call(PyObject *ptr) const {
+        PyObject *result = PyObject_Call(ptr, m_args.ptr(), m_kwargs.ptr());
+        if (!result) {
+            throw error_already_set();
         }
-        return val;
+        return reinterpret_steal<object>(result);
     }
 
 private:
-    // normal argument, possibly needing conversion
     template <typename T>
-    void process(list & /*names_list*/, T &&x) {
-        handle h = detail::make_caster<T>::cast(std::forward<T>(x), policy, {});
-        if (!h) {
+    void process(list &args_list, T &&x) {
+        auto o = reinterpret_steal<object>(
+            detail::make_caster<T>::cast(std::forward<T>(x), policy, {}));
+        if (!o) {
 #if !defined(PYBIND11_DETAILED_ERROR_MESSAGES)
-            throw cast_error_unable_to_convert_call_arg(std::to_string(m_args.size() - 1));
+            throw cast_error_unable_to_convert_call_arg(std::to_string(args_list.size()));
 #else
-            throw cast_error_unable_to_convert_call_arg(std::to_string(m_args.size() - 1),
+            throw cast_error_unable_to_convert_call_arg(std::to_string(args_list.size()),
                                                         type_id<T>());
 #endif
         }
-        m_args.push_back_steal(h.ptr()); // cast returns a new reference
+        args_list.append(std::move(o));
     }
 
-    // * unpacking
-    void process(list & /*names_list*/, detail::args_proxy ap) {
-        if (!ap) {
-            return;
-        }
+    void process(list &args_list, detail::args_proxy ap) {
         for (auto a : ap) {
-            m_args.push_back_borrow(a.ptr());
+            args_list.append(a);
         }
     }
 
-    // named argument
-    // NOLINTNEXTLINE(performance-unnecessary-value-param)
-    void process(list &names_list, arg_v a) {
-        assert(names_list);
+    void process(list & /*args_list*/, arg_v a) {
         if (!a.name) {
 #if !defined(PYBIND11_DETAILED_ERROR_MESSAGES)
             nameless_argument_error();
@@ -2390,8 +1721,7 @@ private:
             nameless_argument_error(a.type);
 #endif
         }
-        auto name = str(a.name);
-        if (names_list.contains(name)) {
+        if (m_kwargs.contains(a.name)) {
 #if !defined(PYBIND11_DETAILED_ERROR_MESSAGES)
             multiple_values_error();
 #else
@@ -2405,27 +1735,22 @@ private:
             throw cast_error_unable_to_convert_call_arg(a.name, a.type);
 #endif
         }
-        names_list.append(std::move(name));
-        m_args.push_back_borrow(a.value.ptr());
+        m_kwargs[a.name] = std::move(a.value);
     }
 
-    // ** unpacking
-    void process(list &names_list, detail::kwargs_proxy kp) {
+    void process(list & /*args_list*/, detail::kwargs_proxy kp) {
         if (!kp) {
             return;
         }
-        assert(names_list);
-        for (auto &&k : reinterpret_borrow<dict>(kp)) {
-            auto name = str(k.first);
-            if (names_list.contains(name)) {
+        for (auto k : reinterpret_borrow<dict>(kp)) {
+            if (m_kwargs.contains(k.first)) {
 #if !defined(PYBIND11_DETAILED_ERROR_MESSAGES)
                 multiple_values_error();
 #else
-                multiple_values_error(name);
+                multiple_values_error(str(k.first));
 #endif
             }
-            names_list.append(std::move(name));
-            m_args.push_back_borrow(k.second.ptr());
+            m_kwargs[k.first] = k.second;
         }
     }
 
@@ -2451,27 +1776,46 @@ private:
     }
 
 private:
-    ref_small_vector<arg_vector_small_size> m_args;
-    tuple m_names;
+    tuple m_args;
+    dict m_kwargs;
 };
 
-/// Collect all arguments, including keywords and unpacking
-template <return_value_policy policy, typename... Args>
+// [workaround(intel)] Separate function required here
+// We need to put this into a separate function because the Intel compiler
+// fails to compile enable_if_t<!all_of<is_positional<Args>...>::value>
+// (tested with ICC 2021.1 Beta 20200827).
+template <typename... Args>
+constexpr bool args_are_all_positional() {
+    return all_of<is_positional<Args>...>::value;
+}
+
+/// Collect only positional arguments for a Python function call
+template <return_value_policy policy,
+          typename... Args,
+          typename = enable_if_t<args_are_all_positional<Args...>()>>
+simple_collector<policy> collect_arguments(Args &&...args) {
+    return simple_collector<policy>(std::forward<Args>(args)...);
+}
+
+/// Collect all arguments, including keywords and unpacking (only instantiated when needed)
+template <return_value_policy policy,
+          typename... Args,
+          typename = enable_if_t<!args_are_all_positional<Args...>()>>
 unpacking_collector<policy> collect_arguments(Args &&...args) {
     // Following argument order rules for generalized unpacking according to PEP 448
-    static_assert(
-        constexpr_last<is_positional, Args...>() < constexpr_first<is_keyword_or_ds, Args...>(),
-        "Invalid function call: positional args must precede keywords and */** unpacking;");
-    static_assert(constexpr_last<is_s_unpacking, Args...>()
-                      < constexpr_first<is_ds_unpacking, Args...>(),
-                  "Invalid function call: * unpacking must precede ** unpacking");
+    static_assert(constexpr_last<is_positional, Args...>()
+                          < constexpr_first<is_keyword_or_ds, Args...>()
+                      && constexpr_last<is_s_unpacking, Args...>()
+                             < constexpr_first<is_ds_unpacking, Args...>(),
+                  "Invalid function call: positional args must precede keywords and ** unpacking; "
+                  "* unpacking must precede ** unpacking");
     return unpacking_collector<policy>(std::forward<Args>(args)...);
 }
 
 template <typename Derived>
 template <return_value_policy policy, typename... Args>
 object object_api<Derived>::operator()(Args &&...args) const {
-#if !defined(NDEBUG) && !defined(Py_LIMITED_API) // PyGILState_Check: not in the stable ABI
+#ifndef NDEBUG
     if (!PyGILState_Check()) {
         pybind11_fail("pybind11::object_api<>::operator() PyGILState_Check() failure.");
     }

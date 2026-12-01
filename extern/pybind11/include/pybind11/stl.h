@@ -11,14 +11,10 @@
 
 #include "pybind11.h"
 #include "detail/common.h"
-#include "detail/descr.h"
-#include "detail/type_caster_base.h"
 
 #include <deque>
-#include <initializer_list>
 #include <list>
 #include <map>
-#include <memory>
 #include <ostream>
 #include <set>
 #include <unordered_map>
@@ -39,115 +35,6 @@
 PYBIND11_NAMESPACE_BEGIN(PYBIND11_NAMESPACE)
 PYBIND11_NAMESPACE_BEGIN(detail)
 
-//
-// Begin: Equivalent of
-//        https://github.com/google/clif/blob/ae4eee1de07cdf115c0c9bf9fec9ff28efce6f6c/clif/python/runtime.cc#L388-L438
-/*
-The three `object_is_convertible_to_*()` functions below are
-the result of converging the behaviors of pybind11 and PyCLIF
-(http://github.com/google/clif).
-
-Originally PyCLIF was extremely far on the permissive side of the spectrum,
-while pybind11 was very far on the strict side. Originally PyCLIF accepted any
-Python iterable as input for a C++ `vector`/`set`/`map` argument, as long as
-the elements were convertible. The obvious (in hindsight) problem was that
-any empty Python iterable could be passed to any of these C++ types, e.g. `{}`
-was accepted for C++ `vector`/`set` arguments, or `[]` for C++ `map` arguments.
-
-The functions below strike a practical permissive-vs-strict compromise,
-informed by tens of thousands of use cases in the wild. A main objective is
-to prevent accidents and improve readability:
-
-- Python literals must match the C++ types.
-
-- For C++ `set`: The potentially reducing conversion from a Python sequence
-  (e.g. Python `list` or `tuple`) to a C++ `set` must be explicit, by going
-  through a Python `set`.
-
-- However, a Python `set` can still be passed to a C++ `vector`. The rationale
-  is that this conversion is not reducing. Implicit conversions of this kind
-  are also fairly commonly used, therefore enforcing explicit conversions
-  would have an unfavorable cost : benefit ratio; more sloppily speaking,
-  such an enforcement would be more annoying than helpful.
-
-Additional checks have been added to allow types derived from `collections.abc.Set` and
-`collections.abc.Mapping` (`collections.abc.Sequence` is already allowed by `PySequence_Check`).
-*/
-
-inline bool object_is_instance_with_one_of_tp_names(PyObject *obj,
-                                                    std::initializer_list<const char *> tp_names) {
-    if (PyType_Check(obj)) {
-        return false;
-    }
-    // A user-defined class can have the same name without being iterable.
-    return tp_name_is_one_of(Py_TYPE(obj), tp_names) && PyIterable_Check(obj);
-}
-
-inline bool object_is_generator(PyObject *obj) {
-#if defined(Py_LIMITED_API)
-    // Exact type check, like PyGen_Check(): a user class named `generator` must not match.
-    // The import can release the GIL, so a plain function-local static could deadlock.
-    PYBIND11_CONSTINIT static gil_safe_call_once_and_store<PyTypeObject *> storage;
-    return Py_TYPE(obj)
-           == storage
-                  .call_once_and_store_result([] {
-                      return reinterpret_cast<PyTypeObject *>(
-                          object(module_::import("types").attr("GeneratorType")).release().ptr());
-                  })
-                  .get_stored();
-#else
-    return PyGen_Check(obj) != 0;
-#endif
-}
-
-inline bool object_is_convertible_to_std_vector(const handle &src) {
-    // Allow sequence-like objects, but not (byte-)string-like objects.
-    if (PySequence_Check(src.ptr()) != 0) {
-        return !PyUnicode_Check(src.ptr()) && !PyBytes_Check(src.ptr());
-    }
-    // Allow generators, set/frozenset and several common iterable types.
-    return object_is_generator(src.ptr()) || (PyAnySet_Check(src.ptr()) != 0)
-           || object_is_instance_with_one_of_tp_names(
-               src.ptr(), {"dict_keys", "dict_values", "dict_items", "map", "zip"});
-}
-
-inline bool object_is_convertible_to_std_set(const handle &src, bool convert) {
-    // Allow set/frozenset and dict keys.
-    // In convert mode: also allow types derived from collections.abc.Set.
-    return ((PyAnySet_Check(src.ptr()) != 0)
-            || object_is_instance_with_one_of_tp_names(src.ptr(), {"dict_keys"}))
-           || (convert && isinstance(src, module_::import("collections.abc").attr("Set")));
-}
-
-inline bool object_is_convertible_to_std_map(const handle &src, bool convert) {
-    // Allow dict.
-    if (PyDict_Check(src.ptr())) {
-        return true;
-    }
-    // Allow types conforming to Mapping Protocol.
-    // According to https://docs.python.org/3/c-api/mapping.html, `PyMappingCheck()` checks for
-    // `__getitem__()` without checking the type of keys. In order to restrict the allowed types
-    // closer to actual Mapping-like types, we also check for the `items()` method.
-    if (PyMapping_Check(src.ptr()) != 0) {
-        PyObject *items = PyObject_GetAttrString(src.ptr(), "items");
-        if (items != nullptr) {
-            bool is_convertible = (PyCallable_Check(items) != 0);
-            Py_DECREF(items);
-            if (is_convertible) {
-                return true;
-            }
-        } else {
-            PyErr_Clear();
-        }
-    }
-    // In convert mode: Allow types derived from collections.abc.Mapping
-    return convert && isinstance(src, module_::import("collections.abc").attr("Mapping"));
-}
-
-//
-// End: Equivalent of clif/python/runtime.cc
-//
-
 /// Extracts an const lvalue reference or rvalue reference for U based on the type of T (e.g. for
 /// forwarding a container element).  Typically used indirect via forwarded_type(), below.
 template <typename T, typename U>
@@ -167,47 +54,10 @@ constexpr forwarded_type<T, U> forward_like(U &&u) {
 template <typename C>
 using has_reserve_method = std::is_same<decltype(std::declval<C>().reserve(0)), void>;
 
-// Provides the type_caster for each element that a container type_caster loads. The element
-// type_casters stay alive with this object only if the elements refer to them, for example the
-// elements of `std::vector<const char *>`.
-template <typename T, bool Keep = cast_refers_to_caster<T>::value>
-class element_casters {
-public:
-    struct slot {
-        // Value-initialized, as the kept type_casters are.
-        explicit slot(element_casters &) : caster() {}
-        make_caster<T> caster;
-    };
-    void clear() {}
-};
-
-template <typename T>
-class element_casters<T, true> {
-public:
-    struct slot {
-        explicit slot(element_casters &owner) : caster(owner.add()) {}
-        make_caster<T> &caster;
-    };
-    void clear() { kept.clear(); }
-
-    element_casters() = default;
-    // Not copyable: the loaded elements refer to the type_casters of the original.
-    element_casters(element_casters &&) = default;
-    element_casters &operator=(element_casters &&) = default;
-
-private:
-    make_caster<T> &add() {
-        kept.emplace_back();
-        return kept.back();
-    }
-    std::list<make_caster<T>> kept; // The elements refer to the nodes, which do not move.
-};
-
 template <typename Type, typename Key>
 struct set_caster {
     using type = Type;
     using key_conv = make_caster<Key>;
-    static constexpr bool refers_to_caster = cast_refers_to_caster<Key>::value;
 
 private:
     template <typename T = Type, enable_if_t<has_reserve_method<T>::value, int> = 0>
@@ -216,42 +66,22 @@ private:
     }
     void reserve_maybe(const anyset &, void *) {}
 
-    element_casters<Key> key_casters;
-
-    bool convert_iterable(const iterable &itbl, bool convert) {
-        key_casters.clear();
-        for (const auto &it : itbl) {
-            typename element_casters<Key>::slot slot(key_casters);
-            key_conv &conv = slot.caster;
-            if (!conv.load(it, convert)) {
+public:
+    bool load(handle src, bool convert) {
+        if (!isinstance<anyset>(src)) {
+            return false;
+        }
+        auto s = reinterpret_borrow<anyset>(src);
+        value.clear();
+        reserve_maybe(s, &value);
+        for (auto entry : s) {
+            key_conv conv;
+            if (!conv.load(entry, convert)) {
                 return false;
             }
             value.insert(cast_op<Key &&>(std::move(conv)));
         }
         return true;
-    }
-
-    bool convert_anyset(const anyset &s, bool convert) {
-        value.clear();
-        reserve_maybe(s, &value);
-        return convert_iterable(s, convert);
-    }
-
-public:
-    bool load(handle src, bool convert) {
-        if (!object_is_convertible_to_std_set(src, convert)) {
-            return false;
-        }
-        if (isinstance<anyset>(src)) {
-            value.clear();
-            return convert_anyset(reinterpret_borrow<anyset>(src), convert);
-        }
-        if (!convert) {
-            return false;
-        }
-        assert(isinstance<iterable>(src));
-        value.clear();
-        return convert_iterable(reinterpret_borrow<iterable>(src), convert);
     }
 
     template <typename T>
@@ -263,71 +93,45 @@ public:
         for (auto &&value : src) {
             auto value_ = reinterpret_steal<object>(
                 key_conv::cast(detail::forward_like<T>(value), policy, parent));
-            if (!value_) {
+            if (!value_ || !s.add(std::move(value_))) {
                 return handle();
             }
-            s.add(std::move(value_));
         }
         return s.release();
     }
 
-    PYBIND11_TYPE_CASTER(type,
-                         io_name("collections.abc.Set", "set") + const_name("[") + key_conv::name
-                             + const_name("]"));
+    PYBIND11_TYPE_CASTER(type, const_name("set[") + key_conv::name + const_name("]"));
 };
 
 template <typename Type, typename Key, typename Value>
 struct map_caster {
     using key_conv = make_caster<Key>;
     using value_conv = make_caster<Value>;
-    static constexpr bool refers_to_caster
-        = any_of<cast_refers_to_caster<Key>, cast_refers_to_caster<Value>>::value;
 
 private:
-    element_casters<Key> key_casters;
-    element_casters<Value> value_casters;
-
     template <typename T = Type, enable_if_t<has_reserve_method<T>::value, int> = 0>
     void reserve_maybe(const dict &d, Type *) {
         value.reserve(d.size());
     }
     void reserve_maybe(const dict &, void *) {}
 
-    bool convert_elements(const dict &d, bool convert) {
+public:
+    bool load(handle src, bool convert) {
+        if (!isinstance<dict>(src)) {
+            return false;
+        }
+        auto d = reinterpret_borrow<dict>(src);
         value.clear();
-        key_casters.clear();
-        value_casters.clear();
         reserve_maybe(d, &value);
-        for (const auto &it : d) {
-            typename element_casters<Key>::slot kslot(key_casters);
-            typename element_casters<Value>::slot vslot(value_casters);
-            key_conv &kconv = kslot.caster;
-            value_conv &vconv = vslot.caster;
+        for (auto it : d) {
+            key_conv kconv;
+            value_conv vconv;
             if (!kconv.load(it.first.ptr(), convert) || !vconv.load(it.second.ptr(), convert)) {
                 return false;
             }
             value.emplace(cast_op<Key &&>(std::move(kconv)), cast_op<Value &&>(std::move(vconv)));
         }
         return true;
-    }
-
-public:
-    bool load(handle src, bool convert) {
-        if (!object_is_convertible_to_std_map(src, convert)) {
-            return false;
-        }
-        if (isinstance<dict>(src)) {
-            return convert_elements(reinterpret_borrow<dict>(src), convert);
-        }
-        if (!convert) {
-            return false;
-        }
-        auto items = reinterpret_steal<object>(PyMapping_Items(src.ptr()));
-        if (!items) {
-            throw error_already_set();
-        }
-        assert(isinstance<iterable>(items));
-        return convert_elements(dict(reinterpret_borrow<iterable>(items)), convert);
     }
 
     template <typename T>
@@ -353,51 +157,23 @@ public:
     }
 
     PYBIND11_TYPE_CASTER(Type,
-                         io_name("collections.abc.Mapping", "dict") + const_name("[")
-                             + key_conv::name + const_name(", ") + value_conv::name
+                         const_name("dict[") + key_conv::name + const_name(", ") + value_conv::name
                              + const_name("]"));
 };
 
 template <typename Type, typename Value>
 struct list_caster {
     using value_conv = make_caster<Value>;
-    static constexpr bool refers_to_caster = cast_refers_to_caster<Value>::value;
 
     bool load(handle src, bool convert) {
-        if (!object_is_convertible_to_std_vector(src)) {
+        if (!isinstance<sequence>(src) || isinstance<bytes>(src) || isinstance<str>(src)) {
             return false;
         }
-        if (isinstance<sequence>(src)) {
-            return convert_elements(src, convert);
-        }
-        if (!convert) {
-            return false;
-        }
-        // Designed to be behavior-equivalent to passing tuple(src) from Python:
-        // The conversion to a tuple will first exhaust the generator object, to ensure that
-        // the generator is not left in an unpredictable (to the caller) partially-consumed
-        // state.
-        assert(isinstance<iterable>(src));
-        return convert_elements(tuple(reinterpret_borrow<iterable>(src)), convert);
-    }
-
-private:
-    element_casters<Value> value_casters;
-
-    template <typename T = Type, enable_if_t<has_reserve_method<T>::value, int> = 0>
-    void reserve_maybe(const sequence &s, Type *) {
-        value.reserve(s.size());
-    }
-    void reserve_maybe(const sequence &, void *) {}
-
-    bool convert_elements(handle seq, bool convert) {
-        auto s = reinterpret_borrow<sequence>(seq);
+        auto s = reinterpret_borrow<sequence>(src);
         value.clear();
-        value_casters.clear();
         reserve_maybe(s, &value);
-        for (const auto &it : seq) {
-            typename element_casters<Value>::slot slot(value_casters);
-            value_conv &conv = slot.caster;
+        for (const auto &it : s) {
+            value_conv conv;
             if (!conv.load(it, convert)) {
                 return false;
             }
@@ -405,6 +181,13 @@ private:
         }
         return true;
     }
+
+private:
+    template <typename T = Type, enable_if_t<has_reserve_method<T>::value, int> = 0>
+    void reserve_maybe(const sequence &s, Type *) {
+        value.reserve(s.size());
+    }
+    void reserve_maybe(const sequence &, void *) {}
 
 public:
     template <typename T>
@@ -420,14 +203,12 @@ public:
             if (!value_) {
                 return handle();
             }
-            list_set_item(l.ptr(), index++, value_.release().ptr()); // steals a reference
+            PyList_SET_ITEM(l.ptr(), index++, value_.release().ptr()); // steals a reference
         }
         return l.release();
     }
 
-    PYBIND11_TYPE_CASTER(Type,
-                         io_name("collections.abc.Sequence", "list") + const_name("[")
-                             + value_conv::name + const_name("]"));
+    PYBIND11_TYPE_CASTER(Type, const_name("list[") + value_conv::name + const_name("]"));
 };
 
 template <typename Type, typename Alloc>
@@ -439,100 +220,41 @@ struct type_caster<std::deque<Type, Alloc>> : list_caster<std::deque<Type, Alloc
 template <typename Type, typename Alloc>
 struct type_caster<std::list<Type, Alloc>> : list_caster<std::list<Type, Alloc>, Type> {};
 
-template <typename ArrayType, typename V, size_t... I>
-ArrayType vector_to_array_impl(V &&v, index_sequence<I...>) {
-    return {{std::move(v[I])...}};
-}
-
-// Based on https://en.cppreference.com/w/cpp/container/array/to_array
-template <typename ArrayType, size_t N, typename V>
-ArrayType vector_to_array(V &&v) {
-    return vector_to_array_impl<ArrayType, V>(std::forward<V>(v), make_index_sequence<N>{});
-}
-
 template <typename ArrayType, typename Value, bool Resizable, size_t Size = 0>
 struct array_caster {
     using value_conv = make_caster<Value>;
-    static constexpr bool refers_to_caster = cast_refers_to_caster<Value>::value;
 
 private:
-    std::unique_ptr<ArrayType> value;
-    element_casters<Value> value_casters;
-
-    // Both `convert_elements` overloads index `l` up to a size that is determined only once,
-    // rather than iterating over `l`: the accesses stay in bounds even if the length of `l`
-    // changes underneath (e.g. if another thread resizes a list in a free-threaded build).
-
-    template <bool R = Resizable, enable_if_t<R, int> = 0>
-    bool convert_elements(handle seq, bool convert) {
-        auto l = reinterpret_borrow<sequence>(seq);
-        const size_t size = l.size();
-        value.reset(new ArrayType{});
-        // Using `resize` to preserve the behavior exactly as it was before PR #5305
-        // For the `resize` to work, `Value` must be default constructible.
-        // For `std::valarray`, this is a requirement:
-        // https://en.cppreference.com/w/cpp/named_req/NumericType
-        value->resize(size);
-        value_casters.clear();
-        for (size_t i = 0; i < size; i++) {
-            // Constructed before the item is fetched.
-            typename element_casters<Value>::slot slot(value_casters);
-            value_conv &conv = slot.caster;
-            const object item = l[i]; // Keeps the item alive while `conv` is in use.
-            if (!conv.load(item, convert)) {
-                return false;
-            }
-            (*value)[i] = cast_op<Value &&>(std::move(conv));
+    template <bool R = Resizable>
+    bool require_size(enable_if_t<R, size_t> size) {
+        if (value.size() != size) {
+            value.resize(size);
         }
         return true;
     }
-
-    template <bool R = Resizable, enable_if_t<!R, int> = 0>
-    bool convert_elements(handle seq, bool convert) {
-        auto l = reinterpret_borrow<sequence>(seq);
-        const size_t size = l.size();
-        if (size != Size) {
-            return false;
-        }
-        // The `temp` storage is needed to support `Value` types that are not
-        // default-constructible.
-        // Deliberate choice: no template specializations, for simplicity, and
-        // because the compile time overhead for the specializations is deemed
-        // more significant than the runtime overhead for the `temp` storage.
-        std::vector<Value> temp;
-        temp.reserve(size);
-        value_casters.clear();
-        for (size_t i = 0; i < size; i++) {
-            // Constructed before the item is fetched.
-            typename element_casters<Value>::slot slot(value_casters);
-            value_conv &conv = slot.caster;
-            const object item = l[i]; // Keeps the item alive while `conv` is in use.
-            if (!conv.load(item, convert)) {
-                return false;
-            }
-            temp.emplace_back(cast_op<Value &&>(std::move(conv)));
-        }
-        value.reset(new ArrayType(vector_to_array<ArrayType, Size>(std::move(temp))));
-        return true;
+    template <bool R = Resizable>
+    bool require_size(enable_if_t<!R, size_t> size) {
+        return size == Size;
     }
 
 public:
     bool load(handle src, bool convert) {
-        if (!object_is_convertible_to_std_vector(src)) {
+        if (!isinstance<sequence>(src)) {
             return false;
         }
-        if (isinstance<sequence>(src)) {
-            return convert_elements(src, convert);
-        }
-        if (!convert) {
+        auto l = reinterpret_borrow<sequence>(src);
+        if (!require_size(l.size())) {
             return false;
         }
-        // Designed to be behavior-equivalent to passing tuple(src) from Python:
-        // The conversion to a tuple will first exhaust the generator object, to ensure that
-        // the generator is not left in an unpredictable (to the caller) partially-consumed
-        // state.
-        assert(isinstance<iterable>(src));
-        return convert_elements(tuple(reinterpret_borrow<iterable>(src)), convert);
+        size_t ctr = 0;
+        for (const auto &it : l) {
+            value_conv conv;
+            if (!conv.load(it, convert)) {
+                return false;
+            }
+            value[ctr++] = cast_op<Value &&>(std::move(conv));
+        }
+        return true;
     }
 
     template <typename T>
@@ -545,43 +267,17 @@ public:
             if (!value_) {
                 return handle();
             }
-            list_set_item(l.ptr(), index++, value_.release().ptr()); // steals a reference
+            PyList_SET_ITEM(l.ptr(), index++, value_.release().ptr()); // steals a reference
         }
         return l.release();
     }
 
-    // Code copied from PYBIND11_TYPE_CASTER macro.
-    // Intentionally preserving the behavior exactly as it was before PR #5305
-    template <typename T_, enable_if_t<std::is_same<ArrayType, remove_cv_t<T_>>::value, int> = 0>
-    static handle cast(T_ *src, return_value_policy policy, handle parent) {
-        if (!src) {
-            return none().release();
-        }
-        if (policy == return_value_policy::take_ownership) {
-            auto h = cast(std::move(*src), policy, parent);
-            delete src; // WARNING: Assumes `src` was allocated with `new`.
-            return h;
-        }
-        return cast(*src, policy, parent);
-    }
-
-    // NOLINTNEXTLINE(google-explicit-constructor)
-    operator ArrayType *() { return &(*value); }
-    // NOLINTNEXTLINE(google-explicit-constructor)
-    operator ArrayType &() { return *value; }
-    // NOLINTNEXTLINE(google-explicit-constructor)
-    operator ArrayType &&() && { return std::move(*value); }
-
-    template <typename T_>
-    using cast_op_type = movable_cast_op_type<T_>;
-
-    static constexpr auto name
-        = const_name<Resizable>(const_name(""), const_name("typing.Annotated["))
-          + io_name("collections.abc.Sequence", "list") + const_name("[") + value_conv::name
-          + const_name("]")
-          + const_name<Resizable>(const_name(""),
-                                  const_name(", \"FixedSize(") + const_name<Size>()
-                                      + const_name(")\"]"));
+    PYBIND11_TYPE_CASTER(ArrayType,
+                         const_name<Resizable>(const_name(""), const_name("Annotated["))
+                             + const_name("list[") + value_conv::name + const_name("]")
+                             + const_name<Resizable>(const_name(""),
+                                                     const_name(", FixedSize(")
+                                                         + const_name<Size>() + const_name(")]")));
 };
 
 template <typename Type, size_t Size>
@@ -611,7 +307,6 @@ struct type_caster<std::unordered_map<Key, Value, Hash, Equal, Alloc>>
 template <typename Type, typename Value = typename Type::value_type>
 struct optional_caster {
     using value_conv = make_caster<Value>;
-    static constexpr bool refers_to_caster = cast_refers_to_caster<Value>::value;
 
     template <typename T>
     static handle cast(T &&src, return_value_policy policy, handle parent) {
@@ -632,9 +327,7 @@ struct optional_caster {
         if (src.is_none()) {
             return true; // default-constructed value is already empty
         }
-        value_casters.clear();
-        typename element_casters<Value>::slot slot(value_casters);
-        value_conv &inner_caster = slot.caster;
+        value_conv inner_caster;
         if (!inner_caster.load(src, convert)) {
             return false;
         }
@@ -643,10 +336,7 @@ struct optional_caster {
         return true;
     }
 
-    PYBIND11_TYPE_CASTER(Type, value_conv::name | make_caster<none>::name);
-
-private:
-    element_casters<Value> value_casters;
+    PYBIND11_TYPE_CASTER(Type, const_name("Optional[") + value_conv::name + const_name("]"));
 };
 
 #if defined(PYBIND11_HAS_OPTIONAL)
@@ -699,21 +389,14 @@ struct variant_caster;
 template <template <typename...> class V, typename... Ts>
 struct variant_caster<V<Ts...>> {
     static_assert(sizeof...(Ts) > 0, "Variant must consist of at least one alternative.");
-    static constexpr bool refers_to_caster = any_of<cast_refers_to_caster<Ts>...>::value;
 
     template <typename U, typename... Us>
     bool load_alternative(handle src, bool convert, type_list<U, Us...>) {
-        auto &casters = std::get<sizeof...(Ts) - sizeof...(Us) - 1>(alternative_casters);
-        casters.clear();
-        {
-            typename element_casters<U>::slot slot(casters);
-            make_caster<U> &caster = slot.caster;
-            if (caster.load(src, convert)) {
-                value = cast_op<U>(std::move(caster));
-                return true;
-            }
+        auto caster = make_caster<U>();
+        if (caster.load(src, convert)) {
+            value = cast_op<U>(std::move(caster));
+            return true;
         }
-        casters.clear(); // Do not keep the type_caster of a rejected alternative.
         return load_alternative(src, convert, type_list<Us...>{});
     }
 
@@ -737,10 +420,10 @@ struct variant_caster<V<Ts...>> {
     }
 
     using Type = V<Ts...>;
-    PYBIND11_TYPE_CASTER(Type, ::pybind11::detail::union_concat(make_caster<Ts>::name...));
-
-private:
-    std::tuple<element_casters<Ts>...> alternative_casters;
+    PYBIND11_TYPE_CASTER(Type,
+                         const_name("Union[")
+                             + ::pybind11::detail::concat(make_caster<Ts>::name...)
+                             + const_name("]"));
 };
 
 #if defined(PYBIND11_HAS_VARIANT)

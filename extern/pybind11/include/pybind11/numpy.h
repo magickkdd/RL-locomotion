@@ -29,12 +29,8 @@
 #include <utility>
 #include <vector>
 
-#ifdef PYBIND11_HAS_SPAN
-#    include <span>
-#endif
-
-#if defined(PYBIND11_NUMPY_1_ONLY)
-#    error "PYBIND11_NUMPY_1_ONLY is no longer supported (see PR #5595)."
+#if defined(PYBIND11_NUMPY_1_ONLY) && !defined(PYBIND11_INTERNAL_NUMPY_1_ONLY_DETECTED)
+#    error PYBIND11_NUMPY_1_ONLY must be defined before any pybind11 header is included.
 #endif
 
 /* This will be true on all flat address space platforms and allows us to reduce the
@@ -53,9 +49,6 @@ PYBIND11_WARNING_DISABLE_MSVC(4127)
 class dtype; // Forward declaration
 class array; // Forward declaration
 
-template <typename>
-struct numpy_scalar; // Forward declaration
-
 PYBIND11_NAMESPACE_BEGIN(detail)
 
 template <>
@@ -71,29 +64,10 @@ struct handle_type_name<array> {
 template <typename type, typename SFINAE = void>
 struct npy_format_descriptor;
 
-// The proxies mirror NumPy's object layouts. Under the abi3t stable ABI PyObject is opaque and
-// its size differs between free-threaded and GIL-enabled interpreters; NumPy >= 2.5 then
-// defines the same structs without the header and returns pointers to them from its C API
-// (`_PyArray_GET_ITEM_DATA`, `_PyDataType_GET_ITEM_DATA`), which the accessors below use.
-// NumPy 2.5.2, the first release supporting Python 3.15, aligns the first
-// field after PyObject_HEAD to 8 bytes on Python 3.15+.
-// This assumes a supported NumPy/Python pairing: older NumPy builds on
-// 32-bit free-threaded Python 3.15 have an incompatible layout.
-#if defined(PYBIND11_OPAQUE_PYOBJECT)
-#    define PYBIND11_NUMPY_PROXY_HEAD
-#    define PYBIND11_NPY_FIRST_FIELD
-#elif PY_VERSION_HEX >= 0x030F0000
-#    define PYBIND11_NUMPY_PROXY_HEAD PyObject_HEAD
-#    define PYBIND11_NPY_FIRST_FIELD alignas(8)
-#else
-#    define PYBIND11_NUMPY_PROXY_HEAD PyObject_HEAD
-#    define PYBIND11_NPY_FIRST_FIELD
-#endif
-
 /* NumPy 1 proxy (always includes legacy fields) */
 struct PyArrayDescr1_Proxy {
-    PYBIND11_NUMPY_PROXY_HEAD
-    PYBIND11_NPY_FIRST_FIELD PyObject *typeobj;
+    PyObject_HEAD
+    PyObject *typeobj;
     char kind;
     char type;
     char byteorder;
@@ -106,9 +80,10 @@ struct PyArrayDescr1_Proxy {
     PyObject *names;
 };
 
+#ifndef PYBIND11_NUMPY_1_ONLY
 struct PyArrayDescr_Proxy {
-    PYBIND11_NUMPY_PROXY_HEAD
-    PYBIND11_NPY_FIRST_FIELD PyObject *typeobj;
+    PyObject_HEAD
+    PyObject *typeobj;
     char kind;
     char type;
     char byteorder;
@@ -116,11 +91,15 @@ struct PyArrayDescr_Proxy {
     int type_num;
     /* Additional fields are NumPy version specific. */
 };
+#else
+/* NumPy 1.x only, we can expose all fields */
+using PyArrayDescr_Proxy = PyArrayDescr1_Proxy;
+#endif
 
 /* NumPy 2 proxy, including legacy fields */
 struct PyArrayDescr2_Proxy {
-    PYBIND11_NUMPY_PROXY_HEAD
-    PYBIND11_NPY_FIRST_FIELD PyObject *typeobj;
+    PyObject_HEAD
+    PyObject *typeobj;
     char kind;
     char type;
     char byteorder;
@@ -139,8 +118,8 @@ struct PyArrayDescr2_Proxy {
 };
 
 struct PyArray_Proxy {
-    PYBIND11_NUMPY_PROXY_HEAD
-    PYBIND11_NPY_FIRST_FIELD char *data;
+    PyObject_HEAD
+    char *data;
     int nd;
     ssize_t *dimensions;
     ssize_t *strides;
@@ -149,16 +128,12 @@ struct PyArray_Proxy {
     int flags;
 };
 
-#undef PYBIND11_NPY_FIRST_FIELD
-
-#if !defined(PYBIND11_OPAQUE_PYOBJECT)
 struct PyVoidScalarObject_Proxy {
     PyObject_VAR_HEAD char *obval;
     PyArrayDescr_Proxy *descr;
     int flags;
     PyObject *base;
 };
-#endif
 
 struct numpy_type_info {
     PyObject *dtype_ptr;
@@ -200,10 +175,19 @@ inline numpy_internals &get_numpy_internals() {
 PYBIND11_NOINLINE module_ import_numpy_core_submodule(const char *submodule_name) {
     module_ numpy = module_::import("numpy");
     str version_string = numpy.attr("__version__");
+
     module_ numpy_lib = module_::import("numpy.lib");
     object numpy_version = numpy_lib.attr("NumpyVersion")(version_string);
     int major_version = numpy_version.attr("major").cast<int>();
 
+#ifdef PYBIND11_NUMPY_1_ONLY
+    if (major_version >= 2) {
+        throw std::runtime_error(
+            "This extension was built with PYBIND11_NUMPY_1_ONLY defined, "
+            "but NumPy 2 is used in this process. For NumPy2 compatibility, "
+            "this extension needs to be rebuilt without the PYBIND11_NUMPY_1_ONLY define.");
+    }
+#endif
     /* `numpy.core` was renamed to `numpy._core` in NumPy 2.0 as it officially
         became a private module. */
     std::string numpy_core_path = major_version >= 2 ? "numpy._core" : "numpy.core";
@@ -228,7 +212,6 @@ constexpr int platform_lookup(int I, Ints... Is) {
 }
 
 struct npy_api {
-    // If you change this code, please review `normalized_dtype_num` below.
     enum constants {
         NPY_ARRAY_C_CONTIGUOUS_ = 0x0001,
         NPY_ARRAY_F_CONTIGUOUS_ = 0x0002,
@@ -258,7 +241,6 @@ struct npy_api {
         NPY_STRING_,
         NPY_UNICODE_,
         NPY_VOID_,
-        NPY_HALF_ = 23, // NPY_DATETIME (21) and NPY_TIMEDELTA (22) are not mirrored
         // Platform-dependent normalization
         NPY_INT8_ = NPY_BYTE_,
         NPY_UINT8_ = NPY_UBYTE_,
@@ -267,31 +249,15 @@ struct npy_api {
         // `npy_common.h` defines the integer aliases. In order, it checks:
         // NPY_BITSOF_LONG, NPY_BITSOF_LONGLONG, NPY_BITSOF_INT, NPY_BITSOF_SHORT, NPY_BITSOF_CHAR
         // and assigns the alias to the first matching size, so we should check in this order.
-        NPY_INT32_ = platform_lookup<std::int32_t, long, int, short>(
-            NPY_LONG_, NPY_INT_, NPY_SHORT_),
+        NPY_INT32_
+        = platform_lookup<std::int32_t, long, int, short>(NPY_LONG_, NPY_INT_, NPY_SHORT_),
         NPY_UINT32_ = platform_lookup<std::uint32_t, unsigned long, unsigned int, unsigned short>(
             NPY_ULONG_, NPY_UINT_, NPY_USHORT_),
-        NPY_INT64_ = platform_lookup<std::int64_t, long, long long, int>(
-            NPY_LONG_, NPY_LONGLONG_, NPY_INT_),
-        NPY_UINT64_ = platform_lookup<std::uint64_t,
-                                      unsigned long,
-                                      unsigned long long,
-                                      unsigned int>(NPY_ULONG_, NPY_ULONGLONG_, NPY_UINT_),
-        NPY_FLOAT32_ = platform_lookup<float, double, float, long double>(
-            NPY_DOUBLE_, NPY_FLOAT_, NPY_LONGDOUBLE_),
-        NPY_FLOAT64_ = platform_lookup<double, double, float, long double>(
-            NPY_DOUBLE_, NPY_FLOAT_, NPY_LONGDOUBLE_),
-        NPY_COMPLEX64_ = platform_lookup<std::complex<float>,
-                                         std::complex<double>,
-                                         std::complex<float>,
-                                         std::complex<long double>>(
-            NPY_DOUBLE_, NPY_FLOAT_, NPY_LONGDOUBLE_),
-        NPY_COMPLEX128_ = platform_lookup<std::complex<double>,
-                                          std::complex<double>,
-                                          std::complex<float>,
-                                          std::complex<long double>>(
-            NPY_DOUBLE_, NPY_FLOAT_, NPY_LONGDOUBLE_),
-        NPY_CHAR_ = std::is_signed<char>::value ? NPY_BYTE_ : NPY_UBYTE_,
+        NPY_INT64_
+        = platform_lookup<std::int64_t, long, long long, int>(NPY_LONG_, NPY_LONGLONG_, NPY_INT_),
+        NPY_UINT64_
+        = platform_lookup<std::uint64_t, unsigned long, unsigned long long, unsigned int>(
+            NPY_ULONG_, NPY_ULONGLONG_, NPY_UINT_),
     };
 
     unsigned int PyArray_RUNTIME_VERSION_;
@@ -315,7 +281,6 @@ struct npy_api {
 
     unsigned int (*PyArray_GetNDArrayCFeatureVersion_)();
     PyObject *(*PyArray_DescrFromType_)(int);
-    PyObject *(*PyArray_TypeObjectFromType_)(int);
     PyObject *(*PyArray_NewFromDescr_)(PyTypeObject *,
                                        PyObject *,
                                        int,
@@ -332,18 +297,22 @@ struct npy_api {
     PyTypeObject *PyVoidArrType_Type_;
     PyTypeObject *PyArrayDescr_Type_;
     PyObject *(*PyArray_DescrFromScalar_)(PyObject *);
-    PyObject *(*PyArray_Scalar_)(void *, PyObject *, PyObject *);
-    void (*PyArray_ScalarAsCtype_)(PyObject *, void *);
     PyObject *(*PyArray_FromAny_)(PyObject *, PyObject *, int, int, int, PyObject *);
     int (*PyArray_DescrConverter_)(PyObject *, PyObject **);
     bool (*PyArray_EquivTypes_)(PyObject *, PyObject *);
+#ifdef PYBIND11_NUMPY_1_ONLY
+    int (*PyArray_GetArrayParamsFromObject_)(PyObject *,
+                                             PyObject *,
+                                             unsigned char,
+                                             PyObject **,
+                                             int *,
+                                             Py_intptr_t *,
+                                             PyObject **,
+                                             PyObject *);
+#endif
     PyObject *(*PyArray_Squeeze_)(PyObject *);
     // Unused. Not removed because that affects ABI of the class.
     int (*PyArray_SetBaseObject_)(PyObject *, PyObject *);
-#if defined(PYBIND11_OPAQUE_PYOBJECT)
-    PyArray_Proxy *(*_PyArray_GET_ITEM_DATA_)(const PyObject *);
-    PyArrayDescr_Proxy *(*_PyDataType_GET_ITEM_DATA_)(const PyObject *);
-#endif
     PyObject *(*PyArray_Resize_)(PyObject *, PyArray_Dims *, int, int);
     PyObject *(*PyArray_Newshape_)(PyObject *, PyArray_Dims *, int);
     PyObject *(*PyArray_View_)(PyObject *, PyObject *, PyObject *);
@@ -355,10 +324,7 @@ private:
         API_PyArrayDescr_Type = 3,
         API_PyVoidArrType_Type = 39,
         API_PyArray_DescrFromType = 45,
-        API_PyArray_TypeObjectFromType = 46,
         API_PyArray_DescrFromScalar = 57,
-        API_PyArray_Scalar = 60,
-        API_PyArray_ScalarAsCtype = 62,
         API_PyArray_FromAny = 69,
         API_PyArray_Resize = 80,
         // CopyInto was slot 82 and 50 was effectively an alias. NumPy 2 removed 82.
@@ -371,10 +337,10 @@ private:
         API_PyArray_View = 137,
         API_PyArray_DescrConverter = 174,
         API_PyArray_EquivTypes = 182,
-        API_PyArray_SetBaseObject = 282,
-        // NumPy >= 2.5: field access for abi3t, where PyObject_HEAD has no fixed size.
-        API__PyArray_GET_ITEM_DATA = 369,
-        API__PyDataType_GET_ITEM_DATA = 372
+#ifdef PYBIND11_NUMPY_1_ONLY
+        API_PyArray_GetArrayParamsFromObject = 278,
+#endif
+        API_PyArray_SetBaseObject = 282
     };
 
     static npy_api lookup() {
@@ -396,10 +362,7 @@ private:
         DECL_NPY_API(PyVoidArrType_Type);
         DECL_NPY_API(PyArrayDescr_Type);
         DECL_NPY_API(PyArray_DescrFromType);
-        DECL_NPY_API(PyArray_TypeObjectFromType);
         DECL_NPY_API(PyArray_DescrFromScalar);
-        DECL_NPY_API(PyArray_Scalar);
-        DECL_NPY_API(PyArray_ScalarAsCtype);
         DECL_NPY_API(PyArray_FromAny);
         DECL_NPY_API(PyArray_Resize);
         DECL_NPY_API(PyArray_CopyInto);
@@ -411,191 +374,16 @@ private:
         DECL_NPY_API(PyArray_View);
         DECL_NPY_API(PyArray_DescrConverter);
         DECL_NPY_API(PyArray_EquivTypes);
-        DECL_NPY_API(PyArray_SetBaseObject);
-#if defined(PYBIND11_OPAQUE_PYOBJECT)
-        if (api.PyArray_RUNTIME_VERSION_ < 0x16) {
-            pybind11_fail(
-                "pybind11 numpy support with the abi3t stable ABI requires numpy >= 2.5");
-        }
-        DECL_NPY_API(_PyArray_GET_ITEM_DATA);
-        DECL_NPY_API(_PyDataType_GET_ITEM_DATA);
+#ifdef PYBIND11_NUMPY_1_ONLY
+        DECL_NPY_API(PyArray_GetArrayParamsFromObject);
 #endif
+        DECL_NPY_API(PyArray_SetBaseObject);
 
 #undef DECL_NPY_API
         return api;
     }
 };
 
-template <typename T>
-struct is_complex : std::false_type {};
-template <typename T>
-struct is_complex<std::complex<T>> : std::true_type {};
-
-template <typename T, typename = void>
-struct npy_format_descriptor_name;
-
-template <typename T>
-struct npy_format_descriptor_name<T, enable_if_t<std::is_integral<T>::value>> {
-    static constexpr auto name = const_name<std::is_same<T, bool>::value>(
-        const_name("numpy.bool"),
-        const_name<std::is_signed<T>::value>("numpy.int", "numpy.uint")
-            + const_name<sizeof(T) * 8>());
-};
-
-template <typename T>
-struct npy_format_descriptor_name<T, enable_if_t<std::is_floating_point<T>::value>> {
-    static constexpr auto name = const_name < std::is_same<T, float>::value
-                                 || std::is_same<T, const float>::value
-                                 || std::is_same<T, double>::value
-                                 || std::is_same<T, const double>::value
-                                        > (const_name("numpy.float") + const_name<sizeof(T) * 8>(),
-                                           const_name("numpy.longdouble"));
-};
-
-template <typename T>
-struct npy_format_descriptor_name<T, enable_if_t<is_complex<T>::value>> {
-    static constexpr auto name = const_name < std::is_same<typename T::value_type, float>::value
-                                 || std::is_same<typename T::value_type, const float>::value
-                                 || std::is_same<typename T::value_type, double>::value
-                                 || std::is_same<typename T::value_type, const double>::value
-                                        > (const_name("numpy.complex")
-                                               + const_name<sizeof(typename T::value_type) * 16>(),
-                                           const_name("numpy.clongdouble"));
-};
-
-template <typename T>
-struct numpy_scalar_info {};
-
-#define PYBIND11_NUMPY_SCALAR_IMPL(ctype_, typenum_)                                              \
-    template <>                                                                                   \
-    struct numpy_scalar_info<ctype_> {                                                            \
-        static constexpr auto name = npy_format_descriptor_name<ctype_>::name;                    \
-        static constexpr int typenum = npy_api::typenum_##_;                                      \
-    }
-
-// boolean type
-PYBIND11_NUMPY_SCALAR_IMPL(bool, NPY_BOOL);
-
-// character types
-PYBIND11_NUMPY_SCALAR_IMPL(char, NPY_CHAR);
-PYBIND11_NUMPY_SCALAR_IMPL(signed char, NPY_BYTE);
-PYBIND11_NUMPY_SCALAR_IMPL(unsigned char, NPY_UBYTE);
-
-// signed integer types
-PYBIND11_NUMPY_SCALAR_IMPL(std::int16_t, NPY_INT16);
-PYBIND11_NUMPY_SCALAR_IMPL(std::int32_t, NPY_INT32);
-PYBIND11_NUMPY_SCALAR_IMPL(std::int64_t, NPY_INT64);
-
-// unsigned integer types
-PYBIND11_NUMPY_SCALAR_IMPL(std::uint16_t, NPY_UINT16);
-PYBIND11_NUMPY_SCALAR_IMPL(std::uint32_t, NPY_UINT32);
-PYBIND11_NUMPY_SCALAR_IMPL(std::uint64_t, NPY_UINT64);
-
-// floating point types
-PYBIND11_NUMPY_SCALAR_IMPL(float, NPY_FLOAT);
-PYBIND11_NUMPY_SCALAR_IMPL(double, NPY_DOUBLE);
-PYBIND11_NUMPY_SCALAR_IMPL(long double, NPY_LONGDOUBLE);
-
-// complex types
-PYBIND11_NUMPY_SCALAR_IMPL(std::complex<float>, NPY_CFLOAT);
-PYBIND11_NUMPY_SCALAR_IMPL(std::complex<double>, NPY_CDOUBLE);
-PYBIND11_NUMPY_SCALAR_IMPL(std::complex<long double>, NPY_CLONGDOUBLE);
-
-#undef PYBIND11_NUMPY_SCALAR_IMPL
-
-// This table normalizes typenums by mapping NPY_INT_, NPY_LONG, ... to NPY_INT32_, NPY_INT64, ...
-// This is needed to correctly handle situations where multiple typenums map to the same type,
-// e.g. NPY_LONG_ may be equivalent to NPY_INT_ or NPY_LONGLONG_ despite having a different
-// typenum. The normalized typenum should always match the values used in npy_format_descriptor.
-// If you change this code, please review `enum constants` above.
-static constexpr int normalized_dtype_num[npy_api::NPY_VOID_ + 1] = {
-    // NPY_BOOL_ =>
-    npy_api::NPY_BOOL_,
-    // NPY_BYTE_ =>
-    npy_api::NPY_BYTE_,
-    // NPY_UBYTE_ =>
-    npy_api::NPY_UBYTE_,
-    // NPY_SHORT_ =>
-    npy_api::NPY_INT16_,
-    // NPY_USHORT_ =>
-    npy_api::NPY_UINT16_,
-    // NPY_INT_ =>
-    sizeof(int) == sizeof(std::int16_t)   ? npy_api::NPY_INT16_
-    : sizeof(int) == sizeof(std::int32_t) ? npy_api::NPY_INT32_
-    : sizeof(int) == sizeof(std::int64_t) ? npy_api::NPY_INT64_
-                                          : npy_api::NPY_INT_,
-    // NPY_UINT_ =>
-    sizeof(unsigned int) == sizeof(std::uint16_t)   ? npy_api::NPY_UINT16_
-    : sizeof(unsigned int) == sizeof(std::uint32_t) ? npy_api::NPY_UINT32_
-    : sizeof(unsigned int) == sizeof(std::uint64_t) ? npy_api::NPY_UINT64_
-                                                    : npy_api::NPY_UINT_,
-    // NPY_LONG_ =>
-    sizeof(long) == sizeof(std::int16_t)   ? npy_api::NPY_INT16_
-    : sizeof(long) == sizeof(std::int32_t) ? npy_api::NPY_INT32_
-    : sizeof(long) == sizeof(std::int64_t) ? npy_api::NPY_INT64_
-                                           : npy_api::NPY_LONG_,
-    // NPY_ULONG_ =>
-    sizeof(unsigned long) == sizeof(std::uint16_t)   ? npy_api::NPY_UINT16_
-    : sizeof(unsigned long) == sizeof(std::uint32_t) ? npy_api::NPY_UINT32_
-    : sizeof(unsigned long) == sizeof(std::uint64_t) ? npy_api::NPY_UINT64_
-                                                     : npy_api::NPY_ULONG_,
-    // NPY_LONGLONG_ =>
-    sizeof(long long) == sizeof(std::int16_t)   ? npy_api::NPY_INT16_
-    : sizeof(long long) == sizeof(std::int32_t) ? npy_api::NPY_INT32_
-    : sizeof(long long) == sizeof(std::int64_t) ? npy_api::NPY_INT64_
-                                                : npy_api::NPY_LONGLONG_,
-    // NPY_ULONGLONG_ =>
-    sizeof(unsigned long long) == sizeof(std::uint16_t)   ? npy_api::NPY_UINT16_
-    : sizeof(unsigned long long) == sizeof(std::uint32_t) ? npy_api::NPY_UINT32_
-    : sizeof(unsigned long long) == sizeof(std::uint64_t) ? npy_api::NPY_UINT64_
-                                                          : npy_api::NPY_ULONGLONG_,
-    // NPY_FLOAT_ =>
-    npy_api::NPY_FLOAT_,
-    // NPY_DOUBLE_ =>
-    npy_api::NPY_DOUBLE_,
-    // NPY_LONGDOUBLE_ =>
-    npy_api::NPY_LONGDOUBLE_,
-    // NPY_CFLOAT_ =>
-    npy_api::NPY_CFLOAT_,
-    // NPY_CDOUBLE_ =>
-    npy_api::NPY_CDOUBLE_,
-    // NPY_CLONGDOUBLE_ =>
-    npy_api::NPY_CLONGDOUBLE_,
-    // NPY_OBJECT_ =>
-    npy_api::NPY_OBJECT_,
-    // NPY_STRING_ =>
-    npy_api::NPY_STRING_,
-    // NPY_UNICODE_ =>
-    npy_api::NPY_UNICODE_,
-    // NPY_VOID_ =>
-    npy_api::NPY_VOID_,
-};
-
-#if defined(PYBIND11_OPAQUE_PYOBJECT)
-inline PyArray_Proxy *array_proxy(void *ptr) {
-    return npy_api::get()._PyArray_GET_ITEM_DATA_(static_cast<PyObject *>(ptr));
-}
-
-inline const PyArray_Proxy *array_proxy(const void *ptr) {
-    return npy_api::get()._PyArray_GET_ITEM_DATA_(static_cast<const PyObject *>(ptr));
-}
-
-inline PyArrayDescr_Proxy *array_descriptor_proxy(PyObject *ptr) {
-    return npy_api::get()._PyDataType_GET_ITEM_DATA_(ptr);
-}
-
-inline const PyArrayDescr_Proxy *array_descriptor_proxy(const PyObject *ptr) {
-    return npy_api::get()._PyDataType_GET_ITEM_DATA_(ptr);
-}
-
-inline const PyArrayDescr1_Proxy *array_descriptor1_proxy(const PyObject *ptr) {
-    return reinterpret_cast<const PyArrayDescr1_Proxy *>(array_descriptor_proxy(ptr));
-}
-
-inline const PyArrayDescr2_Proxy *array_descriptor2_proxy(const PyObject *ptr) {
-    return reinterpret_cast<const PyArrayDescr2_Proxy *>(array_descriptor_proxy(ptr));
-}
-#else
 inline PyArray_Proxy *array_proxy(void *ptr) { return reinterpret_cast<PyArray_Proxy *>(ptr); }
 
 inline const PyArray_Proxy *array_proxy(const void *ptr) {
@@ -617,7 +405,6 @@ inline const PyArrayDescr1_Proxy *array_descriptor1_proxy(const PyObject *ptr) {
 inline const PyArrayDescr2_Proxy *array_descriptor2_proxy(const PyObject *ptr) {
     return reinterpret_cast<const PyArrayDescr2_Proxy *>(ptr);
 }
-#endif
 
 inline bool check_flags(const void *ptr, int flag) {
     return (flag == (array_proxy(ptr)->flags & flag));
@@ -627,6 +414,10 @@ template <typename T>
 struct is_std_array : std::false_type {};
 template <typename T, size_t N>
 struct is_std_array<std::array<T, N>> : std::true_type {};
+template <typename T>
+struct is_complex : std::false_type {};
+template <typename T>
+struct is_complex<std::complex<T>> : std::true_type {};
 
 template <typename T>
 struct array_info_scalar {
@@ -840,64 +631,7 @@ template <typename T, ssize_t Dim>
 struct type_caster<unchecked_mutable_reference<T, Dim>>
     : type_caster<unchecked_reference<T, Dim>> {};
 
-template <typename T>
-struct type_caster<numpy_scalar<T>> {
-    using value_type = T;
-    using type_info = numpy_scalar_info<T>;
-
-    PYBIND11_TYPE_CASTER(numpy_scalar<T>, type_info::name);
-
-    static handle &target_type() {
-        static handle tp = npy_api::get().PyArray_TypeObjectFromType_(type_info::typenum);
-        return tp;
-    }
-
-    static handle &target_dtype() {
-        static handle tp = npy_api::get().PyArray_DescrFromType_(type_info::typenum);
-        return tp;
-    }
-
-    bool load(handle src, bool) {
-        if (isinstance(src, target_type())) {
-            npy_api::get().PyArray_ScalarAsCtype_(src.ptr(), &value.value);
-            return true;
-        }
-        return false;
-    }
-
-    static handle cast(numpy_scalar<T> src, return_value_policy, handle) {
-        return npy_api::get().PyArray_Scalar_(&src.value, target_dtype().ptr(), nullptr);
-    }
-};
-
 PYBIND11_NAMESPACE_END(detail)
-
-template <typename T>
-struct numpy_scalar {
-    using value_type = T;
-
-    value_type value;
-
-    numpy_scalar() = default;
-    explicit numpy_scalar(value_type value) : value(value) {}
-
-    explicit operator value_type() const { return value; }
-    numpy_scalar &operator=(value_type value) {
-        this->value = value;
-        return *this;
-    }
-
-    friend bool operator==(const numpy_scalar &a, const numpy_scalar &b) {
-        return a.value == b.value;
-    }
-
-    friend bool operator!=(const numpy_scalar &a, const numpy_scalar &b) { return !(a == b); }
-};
-
-template <typename T>
-numpy_scalar<T> make_scalar(T value) {
-    return numpy_scalar<T>(value);
-}
 
 class dtype : public object {
 public:
@@ -950,22 +684,22 @@ public:
         return detail::npy_format_descriptor<typename std::remove_cv<T>::type>::dtype();
     }
 
-    /// Return the type number associated with a C++ type.
-    /// This is the constexpr equivalent of `dtype::of<T>().num()`.
-    template <typename T>
-    static constexpr int num_of() {
-        return detail::npy_format_descriptor<typename std::remove_cv<T>::type>::value;
-    }
-
     /// Size of the data type in bytes.
+#ifdef PYBIND11_NUMPY_1_ONLY
+    ssize_t itemsize() const { return detail::array_descriptor_proxy(m_ptr)->elsize; }
+#else
     ssize_t itemsize() const {
         if (detail::npy_api::get().PyArray_RUNTIME_VERSION_ < 0x12) {
             return detail::array_descriptor1_proxy(m_ptr)->elsize;
         }
         return detail::array_descriptor2_proxy(m_ptr)->elsize;
     }
+#endif
 
     /// Returns true for structured data types.
+#ifdef PYBIND11_NUMPY_1_ONLY
+    bool has_fields() const { return detail::array_descriptor_proxy(m_ptr)->names != nullptr; }
+#else
     bool has_fields() const {
         if (detail::npy_api::get().PyArray_RUNTIME_VERSION_ < 0x12) {
             return detail::array_descriptor1_proxy(m_ptr)->names != nullptr;
@@ -976,6 +710,7 @@ public:
         }
         return proxy->names != nullptr;
     }
+#endif
 
     /// Single-character code for dtype's kind.
     /// For example, floating point types are 'f' and integral types are 'i'.
@@ -990,9 +725,7 @@ public:
         return detail::array_descriptor_proxy(m_ptr)->type;
     }
 
-    /// Type number of dtype. Note that different values may be returned for equivalent types,
-    /// e.g. even though ``long`` may be equivalent to ``int`` or ``long long``, they still have
-    /// different type numbers. Consider using `normalized_num` to avoid this.
+    /// type number of dtype.
     int num() const {
         // Note: The signature, `dtype::num` follows the naming of NumPy's public
         // Python API (i.e., ``dtype.num``), rather than its internal
@@ -1000,35 +733,32 @@ public:
         return detail::array_descriptor_proxy(m_ptr)->type_num;
     }
 
-    /// Type number of dtype, normalized to match the return value of `num_of` for equivalent
-    /// types. This function can be used to write switch statements that correctly handle
-    /// equivalent types with different type numbers.
-    int normalized_num() const {
-        int value = num();
-        if (value >= 0 && value <= detail::npy_api::NPY_VOID_) {
-            return detail::normalized_dtype_num[value];
-        }
-        return value;
-    }
-
     /// Single character for byteorder
     char byteorder() const { return detail::array_descriptor_proxy(m_ptr)->byteorder; }
 
-    /// Alignment of the data type
+/// Alignment of the data type
+#ifdef PYBIND11_NUMPY_1_ONLY
+    int alignment() const { return detail::array_descriptor_proxy(m_ptr)->alignment; }
+#else
     ssize_t alignment() const {
         if (detail::npy_api::get().PyArray_RUNTIME_VERSION_ < 0x12) {
             return detail::array_descriptor1_proxy(m_ptr)->alignment;
         }
         return detail::array_descriptor2_proxy(m_ptr)->alignment;
     }
+#endif
 
-    /// Flags for the array descriptor
+/// Flags for the array descriptor
+#ifdef PYBIND11_NUMPY_1_ONLY
+    char flags() const { return detail::array_descriptor_proxy(m_ptr)->flags; }
+#else
     std::uint64_t flags() const {
         if (detail::npy_api::get().PyArray_RUNTIME_VERSION_ < 0x12) {
             return (unsigned char) detail::array_descriptor1_proxy(m_ptr)->flags;
         }
         return detail::array_descriptor2_proxy(m_ptr)->flags;
     }
+#endif
 
 private:
     static object &_dtype_from_pep3118() {
@@ -1213,41 +943,23 @@ public:
     /// Dimensions of the array
     const ssize_t *shape() const { return detail::array_proxy(m_ptr)->dimensions; }
 
-#ifdef PYBIND11_HAS_SPAN
-    /// Dimensions of the array as a span
-    std::span<const ssize_t, std::dynamic_extent> shape_span() const {
-        return std::span(shape(), static_cast<std::size_t>(ndim()));
-    }
-#endif
-
-    /// Dimension along a given axis. Negative axes count from the end.
-    /// Throws if dim is outside [-ndim(), ndim()).
+    /// Dimension along a given axis
     ssize_t shape(ssize_t dim) const {
-        const ssize_t axis = dim < 0 ? dim + ndim() : dim;
-        if (static_cast<size_t>(axis) >= static_cast<size_t>(ndim())) {
+        if (dim >= ndim()) {
             fail_dim_check(dim, "invalid axis");
         }
-        return shape()[axis];
+        return shape()[dim];
     }
 
     /// Strides of the array
     const ssize_t *strides() const { return detail::array_proxy(m_ptr)->strides; }
 
-#ifdef PYBIND11_HAS_SPAN
-    /// Strides of the array as a span
-    std::span<const ssize_t, std::dynamic_extent> strides_span() const {
-        return std::span(strides(), static_cast<std::size_t>(ndim()));
-    }
-#endif
-
-    /// Stride along a given axis. Negative axes count from the end.
-    /// Throws if dim is outside [-ndim(), ndim()).
+    /// Stride along a given axis
     ssize_t strides(ssize_t dim) const {
-        const ssize_t axis = dim < 0 ? dim + ndim() : dim;
-        if (static_cast<size_t>(axis) >= static_cast<size_t>(ndim())) {
+        if (dim >= ndim()) {
             fail_dim_check(dim, "invalid axis");
         }
-        return strides()[axis];
+        return strides()[dim];
     }
 
     /// Return the NumPy array flags
@@ -1264,16 +976,15 @@ public:
     }
 
     /// Pointer to the contained data. If index is not provided, points to the
-    /// beginning of the buffer. Negative indices count from the end of each dimension.
-    /// Throws if an index is out of bounds.
+    /// beginning of the buffer. May throw if the index would lead to out of bounds access.
     template <typename... Ix>
     const void *data(Ix... index) const {
         return static_cast<const void *>(detail::array_proxy(m_ptr)->data + offset_at(index...));
     }
 
     /// Mutable pointer to the contained data. If index is not provided, points to the
-    /// beginning of the buffer. Negative indices count from the end of each dimension.
-    /// Throws if an index is out of bounds or the array is not writeable.
+    /// beginning of the buffer. May throw if the index would lead to out of bounds access.
+    /// May throw if the array is not writeable.
     template <typename... Ix>
     void *mutable_data(Ix... index) {
         check_writeable();
@@ -1281,7 +992,7 @@ public:
     }
 
     /// Byte offset from beginning of the array to a given index (full or partial).
-    /// Negative indices count from the end of each dimension. Throws if an index is out of bounds.
+    /// May throw if the index would lead to out of bounds access.
     template <typename... Ix>
     ssize_t offset_at(Ix... index) const {
         if ((ssize_t) sizeof...(index) > ndim()) {
@@ -1293,7 +1004,7 @@ public:
     ssize_t offset_at() const { return 0; }
 
     /// Item count from beginning of the array to a given index (full or partial).
-    /// Negative indices count from the end of each dimension. Throws if an index is out of bounds.
+    /// May throw if the index would lead to out of bounds access.
     template <typename... Ix>
     ssize_t index_at(Ix... index) const {
         return offset_at(index...) / itemsize();
@@ -1406,7 +1117,8 @@ protected:
 
     template <typename... Ix>
     ssize_t byte_offset(Ix... index) const {
-        return byte_offset_impl(ssize_t(0), shape(), strides(), ssize_t(index)...);
+        check_dimensions(index...);
+        return detail::byte_offset_unsafe(strides(), ssize_t(index)...);
     }
 
     void check_writeable() const {
@@ -1415,20 +1127,21 @@ protected:
         }
     }
 
-    ssize_t byte_offset_impl(ssize_t, const ssize_t *, const ssize_t *) const { return 0; }
+    template <typename... Ix>
+    void check_dimensions(Ix... index) const {
+        check_dimensions_impl(ssize_t(0), shape(), ssize_t(index)...);
+    }
+
+    void check_dimensions_impl(ssize_t, const ssize_t *) const {}
 
     template <typename... Ix>
-    ssize_t byte_offset_impl(
-        ssize_t axis, const ssize_t *shape, const ssize_t *strides, ssize_t i, Ix... index) const {
-        const ssize_t normalized = i < 0 ? i + *shape : i;
-        // Unsigned comparison also rejects indices that remain negative after normalization.
-        if (static_cast<size_t>(normalized) >= static_cast<size_t>(*shape)) {
+    void check_dimensions_impl(ssize_t axis, const ssize_t *shape, ssize_t i, Ix... index) const {
+        if (i >= *shape) {
             throw index_error(std::string("index ") + std::to_string(i)
                               + " is out of bounds for axis " + std::to_string(axis)
                               + " with size " + std::to_string(*shape));
         }
-        const ssize_t remaining = byte_offset_impl(axis + 1, shape + 1, strides + 1, index...);
-        return normalized * *strides + remaining;
+        check_dimensions_impl(axis + 1, shape + 1, index...);
     }
 
     /// Create array from any object -- always returns a new reference
@@ -1516,24 +1229,24 @@ public:
         return static_cast<T *>(array::mutable_data(index...));
     }
 
-    // Reference to element at a given index. Negative indices count from the end of each
-    // dimension. Throws if out of bounds or if the element is not aligned for T.
+    // Reference to element at a given index
     template <typename... Ix>
     const T &at(Ix... index) const {
         if ((ssize_t) sizeof...(index) != ndim()) {
             fail_dim_check(sizeof...(index), "index dimension mismatch");
         }
-        return *static_cast<const T *>(check_aligned(array::data(index...)));
+        return *(static_cast<const T *>(array::data())
+                 + byte_offset(ssize_t(index)...) / itemsize());
     }
 
-    // Mutable reference to element at a given index. Negative indices count from the end of each
-    // dimension. Throws if out of bounds or if the element is not aligned for T.
+    // Mutable reference to element at a given index
     template <typename... Ix>
     T &mutable_at(Ix... index) {
         if ((ssize_t) sizeof...(index) != ndim()) {
             fail_dim_check(sizeof...(index), "index dimension mismatch");
         }
-        return *static_cast<T *>(check_aligned(array::mutable_data(index...)));
+        return *(static_cast<T *>(array::mutable_data())
+                 + byte_offset(ssize_t(index)...) / itemsize());
     }
 
     /**
@@ -1591,16 +1304,6 @@ protected:
                                                        detail::npy_api::NPY_ARRAY_ENSUREARRAY_
                                                            | ExtraFlags,
                                                        nullptr);
-    }
-
-private:
-    // Strides that are not a multiple of alignof(T) can give misaligned elements.
-    template <typename U>
-    static U *check_aligned(U *ptr) {
-        if (reinterpret_cast<std::uintptr_t>(ptr) % alignof(T) != 0) {
-            throw value_error("array element is not aligned for its type");
-        }
-        return ptr;
     }
 };
 
@@ -1663,6 +1366,38 @@ struct compare_buffer_info<T, detail::enable_if_t<detail::is_pod_struct<T>::valu
     }
 };
 
+template <typename T, typename = void>
+struct npy_format_descriptor_name;
+
+template <typename T>
+struct npy_format_descriptor_name<T, enable_if_t<std::is_integral<T>::value>> {
+    static constexpr auto name = const_name<std::is_same<T, bool>::value>(
+        const_name("bool"),
+        const_name<std::is_signed<T>::value>("numpy.int", "numpy.uint")
+            + const_name<sizeof(T) * 8>());
+};
+
+template <typename T>
+struct npy_format_descriptor_name<T, enable_if_t<std::is_floating_point<T>::value>> {
+    static constexpr auto name = const_name < std::is_same<T, float>::value
+                                 || std::is_same<T, const float>::value
+                                 || std::is_same<T, double>::value
+                                 || std::is_same<T, const double>::value
+                                        > (const_name("numpy.float") + const_name<sizeof(T) * 8>(),
+                                           const_name("numpy.longdouble"));
+};
+
+template <typename T>
+struct npy_format_descriptor_name<T, enable_if_t<is_complex<T>::value>> {
+    static constexpr auto name = const_name < std::is_same<typename T::value_type, float>::value
+                                 || std::is_same<typename T::value_type, const float>::value
+                                 || std::is_same<typename T::value_type, double>::value
+                                 || std::is_same<typename T::value_type, const double>::value
+                                        > (const_name("numpy.complex")
+                                               + const_name<sizeof(typename T::value_type) * 16>(),
+                                           const_name("numpy.longcomplex"));
+};
+
 template <typename T>
 struct npy_format_descriptor<
     T,
@@ -1693,12 +1428,8 @@ public:
 };
 
 template <typename T>
-struct npy_format_descriptor<
-    T,
-    enable_if_t<is_same_ignoring_cvref<T, PyObject *>::value
-                || ((std::is_same<T, handle>::value || std::is_same<T, object>::value)
-                    && sizeof(T) == sizeof(PyObject *))>> {
-    static constexpr auto name = const_name("numpy.object_");
+struct npy_format_descriptor<T, enable_if_t<is_same_ignoring_cvref<T, PyObject *>::value>> {
+    static constexpr auto name = const_name("object");
 
     static constexpr int value = npy_api::NPY_OBJECT_;
 
@@ -1865,28 +1596,7 @@ private:
         }
         if (auto descr = reinterpret_steal<object>(api.PyArray_DescrFromScalar_(obj))) {
             if (api.PyArray_EquivTypes_(dtype_ptr(), descr.ptr())) {
-#if defined(PYBIND11_OPAQUE_PYOBJECT)
-                // The scalar struct is opaque. Use the base type's buffer slot: it exposes the
-                // scalar's own storage, which outlives the view. A subclass __buffer__
-                // override may return a temporary, so it must not be used.
-                auto getbuffer = reinterpret_cast<getbufferproc>(
-                    PyType_GetSlot(api.PyVoidArrType_Type_, Py_bf_getbuffer));
-                Py_buffer view;
-                if (getbuffer == nullptr || getbuffer(obj, &view, PyBUF_SIMPLE) != 0) {
-                    PyErr_Clear();
-                    return false;
-                }
-                value = view.buf;
-                // Match the base getter; PyBuffer_Release would invoke subclass release hooks.
-                auto releasebuffer = reinterpret_cast<releasebufferproc>(
-                    PyType_GetSlot(api.PyVoidArrType_Type_, Py_bf_releasebuffer));
-                if (releasebuffer != nullptr) {
-                    releasebuffer(view.obj, &view);
-                }
-                Py_XDECREF(view.obj);
-#else
                 value = ((PyVoidScalarObject_Proxy *) obj)->obval;
-#endif
                 return true;
             }
         }
@@ -1899,29 +1609,16 @@ private:
 #    define PYBIND11_NUMPY_DTYPE_EX(Type, ...) ((void) 0)
 #else
 
-// The _IMPL variants take T parenthesized to survive the comma re-splitting in the
-// PYBIND11_MAP_LIST expansions below; the plain variants keep accepting a bare type (see #4018).
-#    define PYBIND11_UNPAREN_TYPE(T) PYBIND11_TYPE T
-
-#    define PYBIND11_FIELD_DESCRIPTOR_EX_IMPL(T, Field, Name)                                     \
+#    define PYBIND11_FIELD_DESCRIPTOR_EX(T, Field, Name)                                          \
         ::pybind11::detail::field_descriptor {                                                    \
-            Name, offsetof(PYBIND11_UNPAREN_TYPE(T), Field),                                      \
-                sizeof(decltype(std::declval<PYBIND11_UNPAREN_TYPE(T)>().Field)),                 \
-                ::pybind11::format_descriptor<                                                    \
-                    decltype(std::declval<PYBIND11_UNPAREN_TYPE(T)>().Field)>::format(),          \
+            Name, offsetof(T, Field), sizeof(decltype(std::declval<T>().Field)),                  \
+                ::pybind11::format_descriptor<decltype(std::declval<T>().Field)>::format(),       \
                 ::pybind11::detail::npy_format_descriptor<                                        \
-                    decltype(std::declval<PYBIND11_UNPAREN_TYPE(T)>().Field)>::dtype()            \
+                    decltype(std::declval<T>().Field)>::dtype()                                   \
         }
 
-#    define PYBIND11_FIELD_DESCRIPTOR_IMPL(T, Field)                                              \
-        PYBIND11_FIELD_DESCRIPTOR_EX_IMPL(T, Field, #Field)
-
-#    define PYBIND11_FIELD_DESCRIPTOR_EX(T, Field, Name)                                          \
-        PYBIND11_FIELD_DESCRIPTOR_EX_IMPL((T), Field, Name)
-
 // Extract name, offset and format descriptor for a struct field
-#    define PYBIND11_FIELD_DESCRIPTOR(T, Field)                                                   \
-        PYBIND11_FIELD_DESCRIPTOR_EX_IMPL((T), Field, #Field)
+#    define PYBIND11_FIELD_DESCRIPTOR(T, Field) PYBIND11_FIELD_DESCRIPTOR_EX(T, Field, #Field)
 
 // The main idea of this macro is borrowed from https://github.com/swansontec/map-macro
 // (C) William Swanson, Paul Fultz
@@ -1959,7 +1656,7 @@ private:
 #    define PYBIND11_NUMPY_DTYPE(Type, ...)                                                       \
         ::pybind11::detail::npy_format_descriptor<Type>::register_dtype(                          \
             ::std::vector<::pybind11::detail::field_descriptor>{                                  \
-                PYBIND11_MAP_LIST(PYBIND11_FIELD_DESCRIPTOR_IMPL, (Type), __VA_ARGS__)})
+                PYBIND11_MAP_LIST(PYBIND11_FIELD_DESCRIPTOR, Type, __VA_ARGS__)})
 
 #    if defined(_MSC_VER) && !defined(__clang__)
 #        define PYBIND11_MAP2_LIST_NEXT1(test, next)                                              \
@@ -1981,7 +1678,7 @@ private:
 #    define PYBIND11_NUMPY_DTYPE_EX(Type, ...)                                                    \
         ::pybind11::detail::npy_format_descriptor<Type>::register_dtype(                          \
             ::std::vector<::pybind11::detail::field_descriptor>{                                  \
-                PYBIND11_MAP2_LIST(PYBIND11_FIELD_DESCRIPTOR_EX_IMPL, (Type), __VA_ARGS__)})
+                PYBIND11_MAP2_LIST(PYBIND11_FIELD_DESCRIPTOR_EX, Type, __VA_ARGS__)})
 
 #endif // __CLION_IDE__
 
@@ -1991,7 +1688,7 @@ public:
     using value_type = container_type::value_type;
     using size_type = container_type::size_type;
 
-    common_iterator() = default;
+    common_iterator() : m_strides() {}
 
     common_iterator(void *ptr, const container_type &strides, const container_type &shape)
         : p_ptr(reinterpret_cast<char *>(ptr)), m_strides(strides.size()) {
@@ -2393,8 +2090,7 @@ vectorize_helper<Func, Return, Args...> vectorize_extractor(const Func &f, Retur
 template <typename T, int Flags>
 struct handle_type_name<array_t<T, Flags>> {
     static constexpr auto name
-        = io_name("typing.Annotated[numpy.typing.ArrayLike, ", "numpy.typing.NDArray[")
-          + npy_format_descriptor<T>::name + const_name("]");
+        = const_name("numpy.ndarray[") + npy_format_descriptor<T>::name + const_name("]");
 };
 
 PYBIND11_NAMESPACE_END(detail)
@@ -2439,87 +2135,5 @@ template <typename Return,
 Helper vectorize(Return (Class::*f)(Args...) const) {
     return Helper(std::mem_fn(f));
 }
-
-// Intentionally no &&/const&& overloads: vectorized method calls operate on the bound Python
-// instance and should not consume/move-from self.
-// Vectorize a class method (non-const, lvalue ref-qualified):
-template <typename Return,
-          typename Class,
-          typename... Args,
-          typename Helper = detail::vectorize_helper<
-              decltype(std::mem_fn(std::declval<Return (Class::*)(Args...) &>())),
-              Return,
-              Class *,
-              Args...>>
-Helper vectorize(Return (Class::*f)(Args...) &) {
-    return Helper(std::mem_fn(f));
-}
-
-// Vectorize a class method (const, lvalue ref-qualified):
-template <typename Return,
-          typename Class,
-          typename... Args,
-          typename Helper = detail::vectorize_helper<
-              decltype(std::mem_fn(std::declval<Return (Class::*)(Args...) const &>())),
-              Return,
-              const Class *,
-              Args...>>
-Helper vectorize(Return (Class::*f)(Args...) const &) {
-    return Helper(std::mem_fn(f));
-}
-
-#ifdef __cpp_noexcept_function_type
-// Vectorize a class method (non-const, noexcept):
-template <typename Return,
-          typename Class,
-          typename... Args,
-          typename Helper = detail::vectorize_helper<
-              decltype(std::mem_fn(std::declval<Return (Class::*)(Args...) noexcept>())),
-              Return,
-              Class *,
-              Args...>>
-Helper vectorize(Return (Class::*f)(Args...) noexcept) {
-    return Helper(std::mem_fn(f));
-}
-
-// Vectorize a class method (const, noexcept):
-template <typename Return,
-          typename Class,
-          typename... Args,
-          typename Helper = detail::vectorize_helper<
-              decltype(std::mem_fn(std::declval<Return (Class::*)(Args...) const noexcept>())),
-              Return,
-              const Class *,
-              Args...>>
-Helper vectorize(Return (Class::*f)(Args...) const noexcept) {
-    return Helper(std::mem_fn(f));
-}
-
-// Vectorize a class method (non-const, lvalue ref-qualified, noexcept):
-template <typename Return,
-          typename Class,
-          typename... Args,
-          typename Helper = detail::vectorize_helper<
-              decltype(std::mem_fn(std::declval<Return (Class::*)(Args...) & noexcept>())),
-              Return,
-              Class *,
-              Args...>>
-Helper vectorize(Return (Class::*f)(Args...) & noexcept) {
-    return Helper(std::mem_fn(f));
-}
-
-// Vectorize a class method (const, lvalue ref-qualified, noexcept):
-template <typename Return,
-          typename Class,
-          typename... Args,
-          typename Helper = detail::vectorize_helper<
-              decltype(std::mem_fn(std::declval<Return (Class::*)(Args...) const & noexcept>())),
-              Return,
-              const Class *,
-              Args...>>
-Helper vectorize(Return (Class::*f)(Args...) const & noexcept) {
-    return Helper(std::mem_fn(f));
-}
-#endif
 
 PYBIND11_NAMESPACE_END(PYBIND11_NAMESPACE)

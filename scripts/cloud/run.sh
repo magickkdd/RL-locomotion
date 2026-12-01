@@ -45,10 +45,19 @@ cd repo || exit 1
 
 run 600 "$PY" -m pip install -e extern/rsl_rl
 
-# --- 编译 MPC 绑定：pip 失败回退到 setup.py build_ext --inplace ---
+# --- 编译前打印版本（py3.8 需要 vendored pybind11 <= 2.13）---
+PB_H=extern/pybind11/include/pybind11/detail/common.h
+PB_VER=$(awk '/PYBIND11_VERSION_MAJOR/{m=$3} /PYBIND11_VERSION_MINOR/{n=$3} /PYBIND11_VERSION_PATCH/{p=$3} END{printf "%s.%s.%s", m, n, p}' "$PB_H" 2>/dev/null)
+PY_VER=$("$PY" -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')" 2>/dev/null || echo "?")
+echo "pybind11=$PB_VER python=$PY_VER" | tee -a "$LOG"
+
+# --- 编译 MPC 绑定：pip 失败回退到 setup.py build_ext --inplace；两次都失败才退出 ---
 if ! attempt 1800 "$PY" -m pip install -e .; then
   echo "pip install -e . 失败，回退 setup.py build_ext --inplace" | tee -a "$LOG"
-  run 1800 "$PY" setup.py build_ext --inplace
+  if ! attempt 1800 "$PY" setup.py build_ext --inplace; then
+    echo "BUILD FAILED。若日志出现 'PYTHON < 3.9 IS UNSUPPORTED'，说明 vendored pybind11 版本过高（应为 2.13.x，支持 py3.8）。" | tee -a "$LOG"
+    exit 1
+  fi
 fi
 # 编译后立刻验证，不要等到训练时才 ImportError
 run 120 "$PY" -c "import mpc_osqp; print('mpc_osqp OK')"

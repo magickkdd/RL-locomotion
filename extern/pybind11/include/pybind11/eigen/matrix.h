@@ -52,20 +52,11 @@ PYBIND11_NAMESPACE_BEGIN(detail)
 #if EIGEN_VERSION_AT_LEAST(3, 3, 0)
 using EigenIndex = Eigen::Index;
 template <typename Scalar, int Flags, typename StorageIndex>
-using EigenMapSparseMatrix = Eigen::Map<const Eigen::SparseMatrix<Scalar, Flags, StorageIndex>>;
-template <typename T>
-const T *eigen_sparse_map_ptr(const T *ptr) {
-    return ptr;
-}
+using EigenMapSparseMatrix = Eigen::Map<Eigen::SparseMatrix<Scalar, Flags, StorageIndex>>;
 #else
 using EigenIndex = EIGEN_DEFAULT_DENSE_INDEX_TYPE;
 template <typename Scalar, int Flags, typename StorageIndex>
 using EigenMapSparseMatrix = Eigen::MappedSparseMatrix<Scalar, Flags, StorageIndex>;
-// MappedSparseMatrix requires mutable pointers, but the map is only read from.
-template <typename T>
-T *eigen_sparse_map_ptr(const T *ptr) {
-    return const_cast<T *>(ptr);
-}
 #endif
 
 // Matches Eigen::Map, Eigen::Ref, blocks, etc:
@@ -95,10 +86,6 @@ struct EigenConformable {
     EigenIndex rows = 0, cols = 0;
     EigenDStride stride{0, 0};    // Only valid if negativestrides is false!
     bool negativestrides = false; // If true, do not use stride!
-    // A numpy stride that is not a whole number of scalars (e.g. a field of a packed structured
-    // array) cannot be written as an Eigen stride. Only set for an axis of length > 1 (the stride
-    // of a shorter axis is not used). If true, do not use stride!
-    bool badstrides = false;
 
     // NOLINTNEXTLINE(google-explicit-constructor)
     EigenConformable(bool fits = false) : conformable{fits} {}
@@ -127,9 +114,6 @@ struct EigenConformable {
         }
         if (rows == 0 || cols == 0) {
             return true;
-        }
-        if (badstrides) {
-            return false;
         }
         return (props::inner_stride == Eigen::Dynamic || props::inner_stride == stride.inner()
                 || (EigenRowMajor ? cols : rows) == 1)
@@ -201,29 +185,19 @@ struct EigenProps {
                 return false;
             }
 
-            EigenConformable<row_major> result{np_rows, np_cols, np_rstride, np_cstride};
-            result.badstrides = (np_rows > 1 && !whole_scalars(a.strides(0)))
-                                || (np_cols > 1 && !whole_scalars(a.strides(1)));
-            return result;
+            return {np_rows, np_cols, np_rstride, np_cstride};
         }
 
         // Otherwise we're storing an n-vector.  Only one of the strides will be used, but
         // whichever is used, we want the (single) numpy stride value.
         const EigenIndex n = a.shape(0),
                          stride = a.strides(0) / static_cast<ssize_t>(sizeof(Scalar));
-        const bool bad = n > 1 && !whole_scalars(a.strides(0));
-
-        auto make = [bad](EigenIndex r, EigenIndex c, EigenIndex s) {
-            EigenConformable<row_major> result{r, c, s};
-            result.badstrides = bad;
-            return result;
-        };
 
         if (vector) { // Eigen type is a compile-time vector
             if (fixed && size != n) {
                 return false; // Vector size mismatch
             }
-            return make(rows == 1 ? 1 : n, cols == 1 ? 1 : n, stride);
+            return {rows == 1 ? 1 : n, cols == 1 ? 1 : n, stride};
         }
         if (fixed) {
             // The type has a fixed size, but is not a vector: abort
@@ -235,18 +209,12 @@ struct EigenProps {
             if (cols != n) {
                 return false;
             }
-            return make(1, n, stride);
+            return {1, n, stride};
         } // Otherwise it's either fully dynamic, or column dynamic; both become a column vector
         if (fixed_rows && rows != n) {
             return false;
         }
-        return make(n, 1, stride);
-    }
-
-    // True if a numpy byte stride is a whole number of scalars, and can therefore become an Eigen
-    // stride.
-    static bool whole_scalars(ssize_t byte_stride) {
-        return byte_stride % static_cast<ssize_t>(sizeof(Scalar)) == 0;
+        return {n, 1, stride};
     }
 
     static constexpr bool show_writeable
@@ -257,22 +225,19 @@ struct EigenProps {
         = !show_c_contiguous && show_order && requires_col_major;
 
     static constexpr auto descriptor
-        = const_name("typing.Annotated[")
-          + io_name("numpy.typing.ArrayLike, ", "numpy.typing.NDArray[")
-          + npy_format_descriptor<Scalar>::name + io_name("", "]") + const_name(", \"[")
+        = const_name("numpy.ndarray[") + npy_format_descriptor<Scalar>::name + const_name("[")
           + const_name<fixed_rows>(const_name<(size_t) rows>(), const_name("m")) + const_name(", ")
-          + const_name<fixed_cols>(const_name<(size_t) cols>(), const_name("n"))
-          + const_name("]\"")
+          + const_name<fixed_cols>(const_name<(size_t) cols>(), const_name("n")) + const_name("]")
+          +
           // For a reference type (e.g. Ref<MatrixXd>) we have other constraints that might need to
           // be satisfied: writeable=True (for a mutable reference), and, depending on the map's
           // stride options, possibly f_contiguous or c_contiguous.  We include them in the
           // descriptor output to provide some hint as to why a TypeError is occurring (otherwise
-          // it can be confusing to see that a function accepts a
-          // 'typing.Annotated[numpy.typing.NDArray[numpy.float64], "[3,2]"]' and an error message
-          // that you *gave* a numpy.ndarray of the right type and dimensions.
-          + const_name<show_writeable>(", \"flags.writeable\"", "")
-          + const_name<show_c_contiguous>(", \"flags.c_contiguous\"", "")
-          + const_name<show_f_contiguous>(", \"flags.f_contiguous\"", "") + const_name("]");
+          // it can be confusing to see that a function accepts a 'numpy.ndarray[float64[3,2]]' and
+          // an error message that you *gave* a numpy.ndarray of the right type and dimensions.
+          const_name<show_writeable>(", flags.writeable", "")
+          + const_name<show_c_contiguous>(", flags.c_contiguous", "")
+          + const_name<show_f_contiguous>(", flags.f_contiguous", "") + const_name("]");
 };
 
 // Casts an Eigen type to numpy array.  If given a base, the numpy array references the src data,
@@ -351,11 +316,8 @@ struct type_caster<Type, enable_if_t<is_eigen_dense_plain<Type>::value>> {
             return false;
         }
 
-        PYBIND11_WARNING_PUSH
-        PYBIND11_WARNING_DISABLE_GCC("-Wmaybe-uninitialized") // See PR #5516
         // Allocate the new type, then build a numpy reference into it
         value = Type(fits.rows, fits.cols);
-        PYBIND11_WARNING_POP
         auto ref = reinterpret_steal<array>(eigen_ref_array<props>(value));
         if (dims == 1) {
             ref = ref.squeeze();
@@ -377,9 +339,6 @@ private:
     // Cast implementation
     template <typename CType>
     static handle cast_impl(CType *src, return_value_policy policy, handle parent) {
-        if (!src) {
-            return none().release();
-        }
         switch (policy) {
             case return_value_policy::take_ownership:
             case return_value_policy::automatic:
@@ -479,20 +438,13 @@ public:
         }
     }
 
-    // return_descr forces the use of NDArray instead of ArrayLike in args
-    // since Ref<...> args can only accept arrays.
-    static constexpr auto name = return_descr(props::descriptor);
+    static constexpr auto name = props::descriptor;
 
-    // Python -> C++ conversion is not supported: the result would point into a numpy array that
-    // nothing keeps alive.  These exist only to give a clear error if you try anyway.
-    bool load(handle, bool) {
-        static_assert(always_false<MapType>::value, PYBIND11_EIGEN_MESSAGE_MAP_CANNOT_BE_LOADED);
-        return false;
-    }
-    // NOLINTNEXTLINE(google-explicit-constructor)
-    operator MapType() {
-        static_assert(always_false<MapType>::value, PYBIND11_EIGEN_MESSAGE_MAP_CANNOT_BE_LOADED);
-    }
+    // Explicitly delete these: support python -> C++ conversion on these (i.e. these can be return
+    // types but not bound arguments).  We still provide them (with an explicitly delete) so that
+    // you end up here if you try anyway.
+    bool load(handle, bool) = delete;
+    operator MapType() = delete;
     template <typename>
     using cast_op_type = MapType;
 };
@@ -575,17 +527,6 @@ public:
                 return false;
             }
             fits = props::conformable(copy);
-            if (fits && !fits.template stride_compatible<props>()) {
-                // `ensure` does not copy an array of the correct type when `Array` has no layout
-                // flag (dynamic strides), so force a copy to get strides that Eigen can use.
-                copy = reinterpret_steal<Array>(
-                    npy_api::get().PyArray_NewCopy_(copy.ptr(), -1 /* any order */));
-                if (!copy) {
-                    PyErr_Clear();
-                    return false;
-                }
-                fits = props::conformable(copy);
-            }
             if (!fits || !fits.template stride_compatible<props>()) {
                 return false;
             }
@@ -726,12 +667,6 @@ struct type_caster<Type, enable_if_t<is_eigen_sparse<Type>::value>> {
             }
         }
 
-        // Eigen requires sorted inner indices without duplicates
-        if (!obj.attr("has_canonical_format").cast<bool>()) {
-            obj = obj.attr("copy")();
-            obj.attr("sum_duplicates")();
-        }
-
         auto values = array_t<Scalar>((object) obj.attr("data"));
         auto innerIndices = array_t<StorageIndex>((object) obj.attr("indices"));
         auto outerIndices = array_t<StorageIndex>((object) obj.attr("indptr"));
@@ -747,9 +682,9 @@ struct type_caster<Type, enable_if_t<is_eigen_sparse<Type>::value>> {
                                      StorageIndex>(shape[0].cast<Index>(),
                                                    shape[1].cast<Index>(),
                                                    std::move(nnz),
-                                                   eigen_sparse_map_ptr(outerIndices.data()),
-                                                   eigen_sparse_map_ptr(innerIndices.data()),
-                                                   eigen_sparse_map_ptr(values.data()));
+                                                   outerIndices.mutable_data(),
+                                                   innerIndices.mutable_data(),
+                                                   values.mutable_data());
 
         return true;
     }

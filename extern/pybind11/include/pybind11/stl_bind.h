@@ -244,7 +244,7 @@ void vector_modifiers(
             }
 
             auto *seq = new Vector();
-            seq->reserve(slicelength);
+            seq->reserve((size_t) slicelength);
 
             for (size_t i = 0; i < slicelength; ++i) {
                 seq->push_back(v[start]);
@@ -286,28 +286,18 @@ void vector_modifiers(
     cl.def(
         "__delitem__",
         [](Vector &v, const slice &slice) {
-            ssize_t start = 0, stop = 0, step = 0, slicelength = 0;
+            size_t start = 0, stop = 0, step = 0, slicelength = 0;
 
-            if (!slice.compute(
-                    static_cast<ssize_t>(v.size()), &start, &stop, &step, &slicelength)) {
+            if (!slice.compute(v.size(), &start, &stop, &step, &slicelength)) {
                 throw error_already_set();
             }
 
-            if (step == 1) {
+            if (step == 1 && false) {
                 v.erase(v.begin() + (DiffType) start, v.begin() + DiffType(start + slicelength));
-            } else if (slicelength > 0) {
-                // Erase non-contiguous slices in descending index order so that
-                // erasing an element never shifts an index that remains to be erased.
-                if (step > 0) {
-                    start += (slicelength - 1) * step;
-                    step = -step;
-                }
-                while (true) {
+            } else {
+                for (size_t i = 0; i < slicelength; ++i) {
                     v.erase(v.begin() + DiffType(start));
-                    if (--slicelength == 0) {
-                        break;
-                    }
-                    start += step;
+                    start += step - 1;
                 }
             }
         },
@@ -468,13 +458,13 @@ void vector_buffer_impl(Class_ &cl, std::true_type) {
 
         T *p = static_cast<T *>(info.ptr);
         ssize_t step = info.strides[0] / static_cast<ssize_t>(sizeof(T));
+        T *end = p + info.shape[0] * step;
         if (step == 1) {
-            return Vector(p, p + info.shape[0]);
+            return Vector(p, end);
         }
         Vector vec;
         vec.reserve((size_t) info.shape[0]);
-        // Count the items: the end pointer cannot be computed for a stride of 0.
-        for (ssize_t i = 0; i < info.shape[0]; ++i, p += step) {
+        for (; p != end; p += step) {
             vec.push_back(*p);
         }
         return vec;
@@ -497,7 +487,7 @@ PYBIND11_NAMESPACE_END(detail)
 //
 // std::vector
 //
-template <typename Vector, typename holder_type = default_holder_type<Vector>, typename... Args>
+template <typename Vector, typename holder_type = std::unique_ptr<Vector>, typename... Args>
 class_<Vector, holder_type> bind_vector(handle scope, std::string const &name, Args &&...args) {
     using Class_ = class_<Vector, holder_type>;
 
@@ -704,43 +694,9 @@ struct ItemsViewImpl : public detail::items_view {
     Map &map;
 };
 
-inline str format_message_key_error_key_object(handle py_key) {
-    str message = "pybind11::bind_map key";
-    if (!py_key) {
-        return message;
-    }
-    try {
-        message = str(py_key);
-    } catch (const std::exception &) {
-        try {
-            message = repr(py_key);
-        } catch (const std::exception &) {
-            return message;
-        }
-    }
-    const ssize_t cut_length = 100;
-    if (len(message) > 2 * cut_length + 3) {
-        return str(message[slice(0, cut_length, 1)]) + str("✄✄✄")
-               + str(message[slice(-cut_length, static_cast<ssize_t>(len(message)), 1)]);
-    }
-    return message;
-}
-
-template <typename KeyType>
-str format_message_key_error(const KeyType &key) {
-    object py_key;
-    try {
-        py_key = cast(key);
-    } catch (const std::exception &) {
-        do { // Trick to avoid "empty catch" warning/error.
-        } while (false);
-    }
-    return format_message_key_error_key_object(py_key);
-}
-
 PYBIND11_NAMESPACE_END(detail)
 
-template <typename Map, typename holder_type = default_holder_type<Map>, typename... Args>
+template <typename Map, typename holder_type = std::unique_ptr<Map>, typename... Args>
 class_<Map, holder_type> bind_map(handle scope, const std::string &name, Args &&...args) {
     using KeyType = typename Map::key_type;
     using MappedType = typename Map::mapped_type;
@@ -829,8 +785,7 @@ class_<Map, holder_type> bind_map(handle scope, const std::string &name, Args &&
         [](Map &m, const KeyType &k) -> MappedType & {
             auto it = m.find(k);
             if (it == m.end()) {
-                set_error(PyExc_KeyError, detail::format_message_key_error(k));
-                throw error_already_set();
+                throw key_error();
             }
             return it->second;
         },
@@ -853,8 +808,7 @@ class_<Map, holder_type> bind_map(handle scope, const std::string &name, Args &&
     cl.def("__delitem__", [](Map &m, const KeyType &k) {
         auto it = m.find(k);
         if (it == m.end()) {
-            set_error(PyExc_KeyError, detail::format_message_key_error(k));
-            throw error_already_set();
+            throw key_error();
         }
         m.erase(it);
     });

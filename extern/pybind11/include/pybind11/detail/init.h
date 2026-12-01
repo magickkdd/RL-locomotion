@@ -10,7 +10,6 @@
 #pragma once
 
 #include "class.h"
-#include "using_smart_holder.h"
 
 PYBIND11_NAMESPACE_BEGIN(PYBIND11_NAMESPACE)
 
@@ -37,7 +36,7 @@ private:
 
 PYBIND11_NAMESPACE_BEGIN(initimpl)
 
-inline void no_nullptr(const void *ptr) {
+inline void no_nullptr(void *ptr) {
     if (!ptr) {
         throw type_error("pybind11::init(): factory function returned nullptr");
     }
@@ -61,7 +60,7 @@ bool is_alias(Cpp<Class> *ptr) {
 }
 // Failing fallback version of the above for a no-alias class (always returns false)
 template <typename /*Class*/>
-constexpr bool is_alias(const void *) {
+constexpr bool is_alias(void *) {
     return false;
 }
 
@@ -156,7 +155,7 @@ void construct(value_and_holder &v_h, Alias<Class> *alias_ptr, bool) {
 // holder.  This also handles types like std::shared_ptr<T> and std::unique_ptr<T> where T is a
 // derived type (through those holder's implicit conversion from derived class holder
 // constructors).
-template <typename Class, detail::enable_if_t<!is_smart_holder<Holder<Class>>::value, int> = 0>
+template <typename Class>
 void construct(value_and_holder &v_h, Holder<Class> holder, bool need_alias) {
     PYBIND11_WORKAROUND_INCORRECT_MSVC_C4100(need_alias);
     auto *ptr = holder_helper<Holder<Class>>::get(holder);
@@ -167,12 +166,7 @@ void construct(value_and_holder &v_h, Holder<Class> holder, bool need_alias) {
                          "is not an alias instance");
     }
 
-    // Cast away constness to store in void* storage.
-    // The value_and_holder storage is fundamentally untyped (void**), so we lose
-    // const-correctness here by design. The const qualifier will be restored
-    // when the pointer is later retrieved and cast back to the original type.
-    // This explicit const_cast makes the const-removal clearly visible.
-    v_h.value_ptr() = const_cast<void *>(static_cast<const void *>(ptr));
+    v_h.value_ptr() = ptr;
     v_h.type->init_instance(v_h.inst, &holder);
 }
 
@@ -203,92 +197,6 @@ void construct(value_and_holder &v_h, Alias<Class> &&result, bool) {
     v_h.value_ptr() = new Alias<Class>(std::move(result));
 }
 
-template <typename T, typename D>
-smart_holder init_smart_holder_from_unique_ptr(std::unique_ptr<T, D> &&unq_ptr,
-                                               bool void_cast_raw_ptr) {
-    return smart_holder::from_unique_ptr(
-        std::move(unq_ptr), /*mi_subobject_ptr*/ nullptr, void_cast_raw_ptr);
-}
-
-template <typename Class,
-          typename D = std::default_delete<Cpp<Class>>,
-          detail::enable_if_t<is_smart_holder<Holder<Class>>::value, int> = 0>
-void construct(value_and_holder &v_h, std::unique_ptr<Cpp<Class>, D> &&unq_ptr, bool need_alias) {
-    PYBIND11_WORKAROUND_INCORRECT_MSVC_C4100(need_alias);
-    auto *ptr = unq_ptr.get();
-    no_nullptr(ptr);
-    if (Class::has_alias && need_alias && !is_alias<Class>(ptr)) {
-        throw type_error("pybind11::init(): construction failed: returned std::unique_ptr pointee "
-                         "is not an alias instance");
-    }
-    // Here and below: if the new object is a trampoline, the shared_from_this mechanism needs
-    // to be prevented from accessing the smart_holder vptr, because it does not keep the
-    // trampoline Python object alive. For types that don't inherit from enable_shared_from_this
-    // it does not matter if void_cast_raw_ptr is true or false, therefore it's not necessary
-    // to also inspect the type.
-    auto smhldr = init_smart_holder_from_unique_ptr(
-        std::move(unq_ptr), /*void_cast_raw_ptr*/ Class::has_alias && is_alias<Class>(ptr));
-    v_h.value_ptr() = ptr;
-    v_h.type->init_instance(v_h.inst, &smhldr);
-}
-
-template <typename Class,
-          typename D = std::default_delete<Alias<Class>>,
-          detail::enable_if_t<is_smart_holder<Holder<Class>>::value, int> = 0>
-void construct(value_and_holder &v_h,
-               std::unique_ptr<Alias<Class>, D> &&unq_ptr,
-               bool /*need_alias*/) {
-    auto *ptr = unq_ptr.get();
-    no_nullptr(ptr);
-    auto smhldr
-        = init_smart_holder_from_unique_ptr(std::move(unq_ptr), /*void_cast_raw_ptr*/ true);
-    v_h.value_ptr() = ptr;
-    v_h.type->init_instance(v_h.inst, &smhldr);
-}
-
-template <typename PtrType, typename Class>
-void construct_from_shared_ptr(value_and_holder &v_h,
-                               std::shared_ptr<PtrType> &&shd_ptr,
-                               bool need_alias) {
-    static_assert(std::is_same<PtrType, Cpp<Class>>::value
-                      || std::is_same<PtrType, const Cpp<Class>>::value,
-                  "Expected (const) Cpp<Class> as shared_ptr pointee");
-    auto *ptr = shd_ptr.get();
-    no_nullptr(ptr);
-    if (Class::has_alias && need_alias && !is_alias<Class>(ptr)) {
-        throw type_error("pybind11::init(): construction failed: returned std::shared_ptr pointee "
-                         "is not an alias instance");
-    }
-    // Cast to non-const if needed, consistent with internal design
-    auto smhldr
-        = smart_holder::from_shared_ptr(std::const_pointer_cast<Cpp<Class>>(std::move(shd_ptr)));
-    v_h.value_ptr() = const_cast<Cpp<Class> *>(ptr);
-    v_h.type->init_instance(v_h.inst, &smhldr);
-}
-
-template <typename Class, detail::enable_if_t<is_smart_holder<Holder<Class>>::value, int> = 0>
-void construct(value_and_holder &v_h, std::shared_ptr<Cpp<Class>> &&shd_ptr, bool need_alias) {
-    construct_from_shared_ptr<Cpp<Class>, Class>(v_h, std::move(shd_ptr), need_alias);
-}
-
-template <typename Class, detail::enable_if_t<is_smart_holder<Holder<Class>>::value, int> = 0>
-void construct(value_and_holder &v_h,
-               std::shared_ptr<const Cpp<Class>> &&shd_ptr,
-               bool need_alias) {
-    construct_from_shared_ptr<const Cpp<Class>, Class>(v_h, std::move(shd_ptr), need_alias);
-}
-
-template <typename Class, detail::enable_if_t<is_smart_holder<Holder<Class>>::value, int> = 0>
-void construct(value_and_holder &v_h,
-               std::shared_ptr<Alias<Class>> &&shd_ptr,
-               bool /*need_alias*/) {
-    auto *ptr = shd_ptr.get();
-    no_nullptr(ptr);
-    auto smhldr = smart_holder::from_shared_ptr(shd_ptr);
-    v_h.value_ptr() = ptr;
-    v_h.type->init_instance(v_h.inst, &smhldr);
-}
-
 // Implementing class for py::init<...>()
 template <typename... Args>
 struct constructor {
@@ -296,23 +204,23 @@ struct constructor {
     static void execute(Class &cl, const Extra &...extra) {
         cl.def(
             "__init__",
-            [](value_and_holder &v_h,
-               Args... args) { // NOLINT(performance-unnecessary-value-param)
+            [](value_and_holder &v_h, Args... args) {
                 v_h.value_ptr() = construct_or_initialize<Cpp<Class>>(std::forward<Args>(args)...);
             },
             is_new_style_constructor(),
             extra...);
     }
 
-    template <typename Class,
-              typename... Extra,
-              enable_if_t<Class::has_alias && std::is_constructible<Cpp<Class>, Args...>::value,
-                          int> = 0>
+    template <
+        typename Class,
+        typename... Extra,
+        enable_if_t<Class::has_alias && std::is_constructible<Cpp<Class>, Args...>::value, int>
+        = 0>
     static void execute(Class &cl, const Extra &...extra) {
         cl.def(
             "__init__",
             [](value_and_holder &v_h, Args... args) {
-                if (v_h.type_is_exact()) {
+                if (Py_TYPE(v_h.inst) == v_h.type->type) {
                     v_h.value_ptr()
                         = construct_or_initialize<Cpp<Class>>(std::forward<Args>(args)...);
                 } else {
@@ -324,10 +232,11 @@ struct constructor {
             extra...);
     }
 
-    template <typename Class,
-              typename... Extra,
-              enable_if_t<Class::has_alias && !std::is_constructible<Cpp<Class>, Args...>::value,
-                          int> = 0>
+    template <
+        typename Class,
+        typename... Extra,
+        enable_if_t<Class::has_alias && !std::is_constructible<Cpp<Class>, Args...>::value, int>
+        = 0>
     static void execute(Class &cl, const Extra &...extra) {
         cl.def(
             "__init__",
@@ -343,10 +252,11 @@ struct constructor {
 // Implementing class for py::init_alias<...>()
 template <typename... Args>
 struct alias_constructor {
-    template <typename Class,
-              typename... Extra,
-              enable_if_t<Class::has_alias && std::is_constructible<Alias<Class>, Args...>::value,
-                          int> = 0>
+    template <
+        typename Class,
+        typename... Extra,
+        enable_if_t<Class::has_alias && std::is_constructible<Alias<Class>, Args...>::value, int>
+        = 0>
     static void execute(Class &cl, const Extra &...extra) {
         cl.def(
             "__init__",
@@ -367,15 +277,8 @@ template <typename CFunc,
 struct factory;
 
 // Specialization for py::init(Func)
-// Note: The 4th template parameter `void_type()` is explicitly specified to resolve a
-// template ambiguity with the dual-factory specialization below when compiled with
-// nvcc + GCC (see #5565). Without it, both specializations match equally well for the
-// single-factory case, since the 4th parameter defaults to
-// `function_signature_t<void_type(*)()>` = `void_type()`, which the dual-factory
-// specialization can also decompose as `AReturn(AArgs...)` with `AReturn=void_type`
-// and `AArgs={}`.
 template <typename Func, typename Return, typename... Args>
-struct factory<Func, void_type (*)(), Return(Args...), void_type()> {
+struct factory<Func, void_type (*)(), Return(Args...)> {
     remove_reference_t<Func> class_factory;
 
     // NOLINTNEXTLINE(google-explicit-constructor)
@@ -388,7 +291,7 @@ struct factory<Func, void_type (*)(), Return(Args...), void_type()> {
     // instance, or the alias needs to be constructible from a `Class &&` argument.
     template <typename Class, typename... Extra>
     void execute(Class &cl, const Extra &...extra) && {
-#if defined(__cpp_init_captures) && __cpp_init_captures >= 201304L
+#if defined(PYBIND11_CPP14)
         cl.def(
             "__init__",
             [func = std::move(class_factory)]
@@ -399,7 +302,8 @@ struct factory<Func, void_type (*)(), Return(Args...), void_type()> {
             [func]
 #endif
             (value_and_holder &v_h, Args... args) {
-                construct<Class>(v_h, func(std::forward<Args>(args)...), !v_h.type_is_exact());
+                construct<Class>(
+                    v_h, func(std::forward<Args>(args)...), Py_TYPE(v_h.inst) != v_h.type->type);
             },
             is_new_style_constructor(),
             extra...);
@@ -434,7 +338,7 @@ struct factory<CFunc, AFunc, CReturn(CArgs...), AReturn(AArgs...)> {
         static_assert(Class::has_alias,
                       "The two-argument version of `py::init()` can "
                       "only be used if the class has an alias");
-#if defined(__cpp_init_captures) && __cpp_init_captures >= 201304L
+#if defined(PYBIND11_CPP14)
         cl.def(
             "__init__",
             [class_func = std::move(class_factory), alias_func = std::move(alias_factory)]
@@ -446,7 +350,7 @@ struct factory<CFunc, AFunc, CReturn(CArgs...), AReturn(AArgs...)> {
             [class_func, alias_func]
 #endif
             (value_and_holder &v_h, CArgs... args) {
-                if (v_h.type_is_exact()) {
+                if (Py_TYPE(v_h.inst) == v_h.type->type) {
                     // If the instance type equals the registered type we don't have inheritance,
                     // so don't need the alias and can construct using the class function:
                     construct<Class>(v_h, class_func(std::forward<CArgs>(args)...), false);
@@ -478,16 +382,7 @@ void setstate(value_and_holder &v_h, std::pair<T, O> &&result, bool need_alias) 
         // See PR #2972 for details.
         return;
     }
-    // Our tests never run into an unset dict, but being careful here for now (see #5658)
-    auto dict = getattr(instance_object(v_h.inst), "__dict__", none());
-    if (dict.is_none()) {
-        setattr(instance_object(v_h.inst), "__dict__", d);
-    } else {
-        // Keep the original object dict and just update it
-        if (PyDict_Update(dict.ptr(), d.ptr()) < 0) {
-            throw error_already_set();
-        }
-    }
+    setattr((PyObject *) v_h.inst, "__dict__", d);
 }
 
 /// Implementation for py::pickle(GetState, SetState)
@@ -504,15 +399,9 @@ template <typename Get,
           typename NewInstance,
           typename ArgState>
 struct pickle_factory<Get, Set, RetState(Self), NewInstance(ArgState)> {
-    using Ret = intrinsic_t<RetState>;
-    using Arg = intrinsic_t<ArgState>;
-
-    // Subclasses are now allowed for support between type hint and generic versions of types
-    // (e.g.) typing::List <--> list
-    static_assert(std::is_same<Ret, Arg>::value || std::is_base_of<Ret, Arg>::value
-                      || std::is_base_of<Arg, Ret>::value,
-                  "The type returned by `__getstate__` must be the same or subclass of the "
-                  "argument accepted by `__setstate__`");
+    static_assert(std::is_same<intrinsic_t<RetState>, intrinsic_t<ArgState>>::value,
+                  "The type returned by `__getstate__` must be the same "
+                  "as the argument accepted by `__setstate__`");
 
     remove_reference_t<Get> get;
     remove_reference_t<Set> set;
@@ -521,9 +410,9 @@ struct pickle_factory<Get, Set, RetState(Self), NewInstance(ArgState)> {
 
     template <typename Class, typename... Extra>
     void execute(Class &cl, const Extra &...extra) && {
-        cl.def("__getstate__", std::move(get), pos_only());
+        cl.def("__getstate__", std::move(get));
 
-#if defined(__cpp_init_captures) && __cpp_init_captures >= 201304L
+#if defined(PYBIND11_CPP14)
         cl.def(
             "__setstate__",
             [func = std::move(set)]
@@ -534,7 +423,8 @@ struct pickle_factory<Get, Set, RetState(Self), NewInstance(ArgState)> {
             [func]
 #endif
             (value_and_holder &v_h, ArgState state) {
-                setstate<Class>(v_h, func(std::forward<ArgState>(state)), !v_h.type_is_exact());
+                setstate<Class>(
+                    v_h, func(std::forward<ArgState>(state)), Py_TYPE(v_h.inst) != v_h.type->type);
             },
             is_new_style_constructor(),
             extra...);
