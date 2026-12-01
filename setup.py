@@ -37,7 +37,7 @@ def parallelCCompile(self,
     pass
   else:
     mem = max(1, int(round(mem / 1024**3)))  # convert to Gb
-    N = min(2, N)   # 8 GB 机器上防 OOM（-j2）
+    N = int(os.environ.get("JOBS", min(2, N)))   # 本地默认 -j2 防 OOM；云端可 JOBS=8
 
   def _single_compile(obj):
     try:

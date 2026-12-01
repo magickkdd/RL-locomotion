@@ -38,7 +38,7 @@ stance:
 
 assets:
   mjcf: assets/go2/mjcf/scene.xml
-  urdf: assets/go2/urdf/urdf/go2_description.urdf
+  urdf: go2/urdf/urdf/go2_description.urdf   # 相对 assets/（Isaac Gym asset_root）
 
 control:
   sim_dt: 0.001
