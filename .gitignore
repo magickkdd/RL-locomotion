@@ -148,3 +148,6 @@ logs/
 !docs/media/*.png
 !docs/media/*.gif
 !docs/media/*.mp4
+
+# 测试配置需要入库（上游 *.ini 会误忽略）
+!pytest.ini
