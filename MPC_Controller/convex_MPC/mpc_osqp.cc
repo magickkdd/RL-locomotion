@@ -970,7 +970,11 @@ PYBIND11_MODULE(mpc_osqp, m) {
       .def(py::init<double, const std::vector<double>&, int, int, double,
                     // const std::vector<double>&, 
                     double, QPSolverName>())
-      .def("compute_contact_forces", &ConvexMpc::ComputeContactForces)
+      // Release the GIL for the QP solve so per-env controllers can run on a
+      // Python thread pool. pybind11 loads args and converts the return value
+      // with the GIL held; only the C++ call itself runs unlocked.
+      .def("compute_contact_forces", &ConvexMpc::ComputeContactForces,
+           py::call_guard<py::gil_scoped_release>())
       .def("reset_solver", &ConvexMpc::ResetSolver);
 
 #ifdef VERSION_INFO
