@@ -98,6 +98,45 @@ class OnPolicyRunner:
         cur_reward_sum = torch.zeros(self.env.num_envs, dtype=torch.float, device=self.device)
         cur_episode_length = torch.zeros(self.env.num_envs, dtype=torch.float, device=self.device)
 
+        # Early stopping on mean episode length. Tunables come from the environment
+        # so the training config and algorithm stay untouched.
+        #
+        # lenbuffer holds episode lengths in ENV STEPS, not seconds:
+        # max_episode_length = episodeLength_s / sim.dt (e.g. 20 / 0.01 = 2000).
+        # STOP_LEN <= 100 is read as a percentage of max_episode_length, which is
+        # what "98 = 98% of a 20 s episode" means; a literal 98 steps would be
+        # 0.98 s and would trip immediately. Values > 100 are taken as an
+        # absolute step count.
+        min_iters = int(os.environ.get('MIN_ITERS', 200))
+        stop_len_raw = float(os.environ.get('STOP_LEN', 98))
+        stop_patience = int(os.environ.get('STOP_PATIENCE', 20))
+        max_ep_len = getattr(self.env, 'max_episode_length', None)
+        if stop_len_raw > 100:
+            stop_len = stop_len_raw
+            stop_desc = f"{stop_len:.0f} steps (absolute)"
+        elif max_ep_len:
+            stop_len = max_ep_len * stop_len_raw / 100.0
+            stop_desc = f"{stop_len:.0f} steps ({stop_len_raw:g}% of {max_ep_len})"
+        else:
+            stop_len = stop_len_raw
+            stop_desc = f"{stop_len:g} steps (absolute, max_episode_length unknown)"
+        print(f"early stop: MIN_ITERS={min_iters} STOP_LEN={stop_desc} "
+              f"STOP_PATIENCE={stop_patience}")
+        best_len = -1.0
+        best_iter = -1
+        good_iters = 0
+        early_stopped = False
+
+        def save_at(path, iter_value):
+            """save() records self.current_learning_iteration; stamp the real one
+            without disturbing the value used for logging/resume."""
+            prev = self.current_learning_iteration
+            self.current_learning_iteration = iter_value
+            try:
+                self.save(path)
+            finally:
+                self.current_learning_iteration = prev
+
         tot_iter = self.current_learning_iteration + num_learning_iterations
         for it in range(self.current_learning_iteration, tot_iter):
             start = time.time()
@@ -137,9 +176,40 @@ class OnPolicyRunner:
             if it % self.save_interval == 0:
                 self.save(os.path.join(self.log_dir, 'model_{}.pt'.format(it)))
             ep_infos.clear()
-        
-        self.current_learning_iteration += num_learning_iterations
-        self.save(os.path.join(self.log_dir, 'model_{}.pt'.format(self.current_learning_iteration)))
+
+            # --- early stopping / best model -------------------------------
+            if len(lenbuffer) > 0:
+                mean_ep_len = statistics.mean(lenbuffer)
+                if len(lenbuffer) >= 50:
+                    if mean_ep_len > best_len:
+                        best_len = mean_ep_len
+                        best_iter = it
+                        if self.log_dir is not None:
+                            save_at(os.path.join(self.log_dir, 'model_best.pt'), it)
+                    if it >= min_iters and mean_ep_len >= stop_len:
+                        good_iters += 1
+                    else:
+                        good_iters = 0
+                    if good_iters >= stop_patience:
+                        print(f"EARLY STOP at iter {it}: mean_ep_len={mean_ep_len:.2f} "
+                              f">= {stop_len:.0f} for {good_iters} iters")
+                        self.current_learning_iteration = it + 1
+                        if self.log_dir is not None:
+                            # model_best.pt already holds the best weights on disk;
+                            # do NOT rewrite it here or a worse current model would
+                            # clobber the real best.
+                            save_at(os.path.join(self.log_dir, 'model_final.pt'), it + 1)
+                        early_stopped = True
+                        break
+
+        if not early_stopped:
+            self.current_learning_iteration += num_learning_iterations
+            self.save(os.path.join(self.log_dir, 'model_{}.pt'.format(self.current_learning_iteration)))
+
+        if best_iter >= 0:
+            print(f"best_len={best_len:.2f} at iter={best_iter}")
+        else:
+            print("best_len=N/A (lenbuffer never reached 50 episodes)")
 
     def log(self, locs, width=80, pad=35):
         self.tot_timesteps += self.num_steps_per_env * self.env.num_envs
