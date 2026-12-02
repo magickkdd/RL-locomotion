@@ -1,7 +1,8 @@
 #!/bin/bash
 # 云端一键训练（单文件，逻辑内嵌）。启动：bash /code/workspace/run.sh
 # 只有 /data 持久；token 只从 /data/secrets/gh_token 读，不写进本文件、不进仓库、不进 URL。
-# 可调：ENVS=64 / ITERS=50 / SMOKE_ITERS=1 / JOBS=8
+# 可调：ENVS=64 / ITERS=3000(上限) / SMOKE_ITERS=1 / JOBS=8
+# 早停：MIN_ITERS=200 / STOP_LEN=98(占 max_episode_length 的百分比) / STOP_PATIENCE=20
 set -uo pipefail
 
 # py3.8 + 新 setuptools 的 distutils shim 是训练启动失败的主因：强制用 stdlib distutils
@@ -21,9 +22,15 @@ mkdir -p "$TENSORBOARD_LOGDIR" 2>/dev/null || true
 NAME=go2_train
 LOG=/data/runs_logs/${NAME}_$(date +%H%M%S).log
 ENVS=${ENVS:-64}
-ITERS=${ITERS:-50}
+# ITERS 是迭代上限，不是目标：早停达标会提前结束
+ITERS=${ITERS:-3000}
 SMOKE_ITERS=${SMOKE_ITERS:-1}
 export JOBS=${JOBS:-8}
+
+# 早停：按 episode length 判定，参数走环境变量，不改训练算法与超参
+export MIN_ITERS=${MIN_ITERS:-200}
+export STOP_LEN=${STOP_LEN:-98}
+export STOP_PATIENCE=${STOP_PATIENCE:-20}
 
 run() {   # 失败即退出
   local t="$1"; shift
@@ -300,6 +307,7 @@ fi
 CKPT=/data/ckpt/$(date +%m%d_%H%M)
 mkdir -p "$CKPT"
 echo "=== envs=$ENVS iters=$ITERS jobs=$JOBS tb=$TENSORBOARD_LOGDIR ckpt=$CKPT ===" | tee -a "$LOG"
+echo "=== early stop: MIN_ITERS=$MIN_ITERS STOP_LEN=$STOP_LEN(% of max_episode_length) STOP_PATIENCE=$STOP_PATIENCE ===" | tee -a "$LOG"
 echo "=== smoke: max_iterations=$SMOKE_ITERS, TRAIN_ARGS=$TRAIN_ARGS ===" | tee -a "$LOG"
 
 run 600 "$PY" train.py $TRAIN_ARGS max_iterations=$SMOKE_ITERS
@@ -307,13 +315,19 @@ EVENTS=$(find "$TENSORBOARD_LOGDIR" -name "events.out.tfevents*" | head -3)
 echo "events: ${EVENTS:-NONE}" | tee -a "$LOG"
 [ -n "$EVENTS" ] || { echo "smoke 后没有 events 文件，停止（先修 logger）" | tee -a "$LOG"; exit 1; }
 
-echo "=== long run: max_iterations=$ITERS, TRAIN_ARGS=$TRAIN_ARGS ===" | tee -a "$LOG"
-run 7200 "$PY" train.py $TRAIN_ARGS max_iterations=$ITERS
+echo "=== long run: max_iterations=$ITERS (上限), TRAIN_ARGS=$TRAIN_ARGS ===" | tee -a "$LOG"
+run 21600 "$PY" train.py $TRAIN_ARGS max_iterations=$ITERS
 
 # ---------------------------------------------------------------------------
-# 10) 归档：ckpt + TensorBoard 一并放 /data/runs_logs 便于下载
+# 10) 归档：ckpt（含 model_best.pt）+ TensorBoard 一并放 /data/runs_logs
 # ---------------------------------------------------------------------------
-find "$TENSORBOARD_LOGDIR" -name "model_*.pt" -exec cp -v {} "$CKPT"/ \; 2>&1 | tail -3 | tee -a "$LOG" || true
+# -name "model_*.pt" 同时匹配 model_<iter>.pt / model_best.pt / model_final.pt
+find "$TENSORBOARD_LOGDIR" -name "model_*.pt" -exec cp -v {} "$CKPT"/ \; 2>&1 | tail -5 | tee -a "$LOG" || true
+if [ -f "$CKPT/model_best.pt" ]; then
+  echo "model_best.pt OK ($(stat -c %s "$CKPT/model_best.pt") bytes)" | tee -a "$LOG"
+else
+  echo "WARN: model_best.pt 未生成（lenbuffer 未达到 50 条 episode？）" | tee -a "$LOG"
+fi
 STAMP=$(date +%m%d_%H%M)
 tar czf "/data/runs_logs/go2_ckpt_${STAMP}.tgz" -C "$CKPT" . 2>/dev/null || true
 tar czf "/data/runs_logs/go2_tb_${STAMP}.tgz" -C "$(dirname "$TENSORBOARD_LOGDIR")" "$(basename "$TENSORBOARD_LOGDIR")" 2>/dev/null || true
