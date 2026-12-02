@@ -136,7 +136,15 @@ fi
 run 120 "$PY" -c "import mpc_osqp; print('mpc_osqp OK')"
 
 # ---------------------------------------------------------------------------
-# 5) distutils / tensorboard 直接验证（smoke 之前，避免 train.py 才炸）
+# 5) 训练侧第三方依赖：一次性装齐（幂等，装进 /data 持久盘）
+# ---------------------------------------------------------------------------
+DEPS="hydra-core omegaconf absl-py scipy pyyaml"
+if ! "$PY" -c "import hydra, omegaconf, absl, scipy, yaml, numpy" >/dev/null 2>&1; then
+  run 900 "$PY" -m pip install $DEPS
+fi
+
+# ---------------------------------------------------------------------------
+# 6) distutils / tensorboard 直接验证（setuptools 过新时回退）
 # ---------------------------------------------------------------------------
 TB_CMD="from torch.utils.tensorboard import SummaryWriter; print('tb OK')"
 if ! attempt 120 "$PY" -c "$TB_CMD"; then
@@ -151,7 +159,7 @@ if ! attempt 120 "$PY" -c "$TB_CMD"; then
 fi
 
 # ---------------------------------------------------------------------------
-# 6) 训练前：URDF 里所有 mesh 必须真实存在（计数与循环用同一正则）
+# 7) 训练前：URDF 里所有 mesh 必须真实存在（计数与循环用同一正则）
 # ---------------------------------------------------------------------------
 run 120 "$PY" - <<'PY'
 import pathlib, re, sys
@@ -179,9 +187,77 @@ print(f"URDF meshes OK (n={len(refs)})")
 PY
 
 # ---------------------------------------------------------------------------
-# 7) 训练
+# 8) 全链路 import 检查：照 train.py / tasks/go2.py 顺序逐个导入，
+#    一次报出所有缺失模块（替代在 smoke 里逐个试错）。
+#    必须在 cd 进 RL_Environment 之后跑：MPC_Controller 的顶层模块靠 cwd 解析，
+#    在仓库根跑会误报 ModuleNotFoundError。
 # ---------------------------------------------------------------------------
 cd RL_Environment || exit 1
+ls ../extern/rsl_rl/rsl_rl/env/vec_env.py >/dev/null 2>&1 || { echo "rsl_rl.env missing (被 .gitignore env/ 误伤?)"; exit 1; }
+
+run 600 "$PY" - <<'PY'
+import importlib.util, subprocess, sys
+
+# (label, module to probe with find_spec, import statement in train.py order)
+CHAIN = [
+    ("isaacgym",       "isaacgym",                          "import isaacgym"),
+    ("hydra",          "hydra",                             "import hydra"),
+    ("omegaconf",      "omegaconf",                         "import omegaconf"),
+    ("yaml",           "yaml",                              "import yaml"),
+    ("absl",           "absl",                              "import absl"),
+    ("scipy",          "scipy",                             "import scipy"),
+    ("numpy",          "numpy",                             "import numpy"),
+    ("torch",          "torch",                             "import torch"),
+    ("tensorboard",    "torch.utils.tensorboard",           "from torch.utils.tensorboard import SummaryWriter"),
+    ("rsl_rl",         "rsl_rl",                            "import rsl_rl"),
+    ("rsl_rl.runners", "rsl_rl.runners",                    "from rsl_rl.runners import OnPolicyRunner"),
+    ("rsl_rl.env",     "rsl_rl.env",                        "from rsl_rl.env import VecEnv"),
+    ("MPC_Controller.Parameters", "MPC_Controller.Parameters",
+     "from MPC_Controller.Parameters import Parameters"),
+    ("MPC_Controller.robot_runner.RobotRunnerFSM", "MPC_Controller.robot_runner.RobotRunnerFSM",
+     "from MPC_Controller.robot_runner.RobotRunnerFSM import RobotRunnerFSM"),
+    ("mpc_osqp",       "mpc_osqp",                          "import mpc_osqp"),
+]
+
+failures = []
+for label, probe, stmt in CHAIN:
+    try:
+        if importlib.util.find_spec(probe) is None:
+            raise ModuleNotFoundError(f"No module named '{probe}'")
+        exec(stmt, {})
+        print(f"ok       {label}", flush=True)
+    except BaseException as e:
+        msg = f"{type(e).__name__}: {e}"
+        failures.append((label, msg))
+        print(f"MISSING  {label}  <- {msg}", flush=True)
+        # isaacgym stub 是 train.py 第一条 import，它缺了后面全是连坐，不再往下探
+        if label == "isaacgym":
+            break
+
+if failures:
+    for label, msg in failures:
+        print(f"\nmissing module: {label}  ({msg})")
+    # pip show 用的是发行包名，和 import 名不一定一致（absl-py / hydra-core / pyyaml）
+    pkgs = []
+    for label, _ in failures:
+        pkg = {"absl": "absl-py", "hydra": "hydra-core", "yaml": "pyyaml"}.get(
+            label.split(".")[0], label.split(".")[0])
+        if pkg not in pkgs:
+            pkgs.append(pkg)
+    for pkg in pkgs:
+        print(f"\n--- pip show {pkg} ---")
+        r = subprocess.run([sys.executable, "-m", "pip", "show", pkg],
+                           capture_output=True, text=True)
+        print((r.stdout or r.stderr).strip())
+    print("\nIMPORT CHAIN FAILED", flush=True)
+    sys.exit(1)
+
+print("IMPORT CHAIN OK", flush=True)
+PY
+
+# ---------------------------------------------------------------------------
+# 9) 训练
+# ---------------------------------------------------------------------------
 CKPT=/data/ckpt/$(date +%m%d_%H%M)
 mkdir -p "$CKPT"
 echo "=== envs=$ENVS iters=$ITERS jobs=$JOBS tb=$TENSORBOARD_LOGDIR ckpt=$CKPT ===" | tee -a "$LOG"
@@ -194,7 +270,7 @@ echo "events: ${EVENTS:-NONE}" | tee -a "$LOG"
 run 7200 "$PY" train.py task=Go2 headless=True sim.no_camera=True num_envs=$ENVS max_iterations=$ITERS
 
 # ---------------------------------------------------------------------------
-# 8) 归档：ckpt + TensorBoard 一并放 /data/runs_logs 便于下载
+# 10) 归档：ckpt + TensorBoard 一并放 /data/runs_logs 便于下载
 # ---------------------------------------------------------------------------
 find "$TENSORBOARD_LOGDIR" -name "model_*.pt" -exec cp -v {} "$CKPT"/ \; 2>&1 | tail -3 | tee -a "$LOG" || true
 STAMP=$(date +%m%d_%H%M)
