@@ -2,6 +2,7 @@ import numpy as np
 import os
 import torch
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 sys.path.append("..")
 
@@ -229,6 +230,13 @@ class Go2(VecTask):
 
         self.base_index = self.gym.find_actor_rigid_body_handle(self.envs[0], self.actor_handles[0], "trunk")
 
+        # MPC 求解线程池：None 表示串行（MPC_THREADS<=1）。
+        # 只有 MPC 求解在池里跑，isaacgym 调用仍留在主线程。
+        mpc_threads = int(os.environ.get("MPC_THREADS", 4))
+        self._pool = ThreadPoolExecutor(max_workers=mpc_threads) if mpc_threads > 1 else None
+        if self._pool is not None:
+            print(f"[Go2] MPC thread pool: {mpc_threads} workers", flush=True)
+
     def pre_physics_step(self, actions):
         self.actions = actions.clone().to(self.device)
         if Parameters.bridge_MPC_to_RL:
@@ -254,11 +262,22 @@ class Go2(VecTask):
             dof_state_cpu = self.dof_state.detach().cpu().numpy().astype(DTYPE)
             root_states_cpu = self.root_states.detach().cpu().numpy().astype(DTYPE)
             commands_cpu = self.commands.detach().cpu().numpy().astype(DTYPE)
-            for idx, controller in enumerate(self.controllers):
+
+            # 每个 env 有独立的 RobotRunnerMin（独立的 ConvexMpc 实例），MPC 求解
+            # 期间 compute_contact_forces 已 py::gil_scoped_release，因此这里可以
+            # 真正并行。MPC_THREADS=1 时退化成串行，用于数值一致性对照。
+            def _solve(idx):
                 commands = np.concatenate((commands_cpu[idx], actions_cpu[idx], [0.0]), axis=0).astype(DTYPE)
-                torques_cpu[idx] = controller.run(dof_state_cpu[idx*self.num_dof:(idx+1)*self.num_dof],
-                                                  root_states_cpu[idx],
-                                                  commands)
+                return self.controllers[idx].run(
+                    dof_state_cpu[idx*self.num_dof:(idx+1)*self.num_dof],
+                    root_states_cpu[idx],
+                    commands)
+
+            if self._pool is None:
+                for idx in range(self.num_envs):
+                    torques_cpu[idx] = _solve(idx)
+            else:
+                torques_cpu[:] = np.stack(list(self._pool.map(_solve, range(self.num_envs))))
 
             torques_gpu = torch.from_numpy(torques_cpu.astype(np.float32)).to(self.device)
             # *maybe clip output torques is not a good idea in training
@@ -401,7 +420,8 @@ def compute_robot_reward(
     rew_torque = torch.sum(torch.square(torques), dim=1) * rew_scales["torque"]
 
     total_reward = rew_lin_vel_xy + rew_lin_vel_z + rew_ang_vel_xy + rew_ang_vel_z + rew_torque + rew_collision
-    total_reward = torch.clip(total_reward, 0., None)
+    # 不要裁剪到非负：lin_vel_z / ang_vel_xy / torque 三项都是负值惩罚，
+    # clip(0, None) 会把它们整体抹平，策略收不到"别乱抖"的梯度。
     # reset agents
     reset = torch.norm(contact_forces[:, base_index, :], dim=1) > 1.
     reset = reset | torch.any(knee_contact, dim=1)
