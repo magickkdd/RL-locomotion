@@ -420,8 +420,7 @@ def compute_robot_reward(
     rew_torque = torch.sum(torch.square(torques), dim=1) * rew_scales["torque"]
 
     total_reward = rew_lin_vel_xy + rew_lin_vel_z + rew_ang_vel_xy + rew_ang_vel_z + rew_torque + rew_collision
-    # 不要裁剪到非负：lin_vel_z / ang_vel_xy / torque 三项都是负值惩罚，
-    # clip(0, None) 会把它们整体抹平，策略收不到"别乱抖"的梯度。
+    total_reward = torch.clip(total_reward, 0., None)
     # reset agents
     reset = torch.norm(contact_forces[:, base_index, :], dim=1) > 1.
     reset = reset | torch.any(knee_contact, dim=1)
