@@ -1,3 +1,5 @@
+import os
+
 from MPC_Controller.common.DesiredStateCommand import DesiredStateCommand
 from MPC_Controller.FSM_states.ControlFSMData import ControlFSMData
 from MPC_Controller.Parameters import Parameters
@@ -18,8 +20,11 @@ class RobotRunnerMin:
         """
         self.robotType = robotType
 
-        self.cMPC = ConvexMPCLocomotion(Parameters.controller_dt,
-                27/(1000.0*Parameters.controller_dt))
+        # MPC 求解间隔（以控制周期计）。默认 2 => 50 Hz。
+        # 提速时可传 MPC_DECIMATION=4（25 Hz）。原实现写死 27ms/controller_dt，
+        # int() 截断后恰好也是 2，这里改成显式可配、默认值保持不变。
+        _iters = int(os.environ.get("MPC_DECIMATION", 2))
+        self.cMPC = ConvexMPCLocomotion(Parameters.controller_dt, _iters)
 
         # init quadruped
         if self.robotType in RobotType:
