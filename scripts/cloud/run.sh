@@ -45,13 +45,39 @@ attempt() {   # 失败返回非零，不退出（用于可回退步骤）
 cd /code/workspace || exit 1
 REPO=repo
 repo_reuse=no
+# 逐文件刷新时 git 会打 "Updating files: xx%" 进度，慢盘上容易被 timeout/平台打断；
+# 统一关掉进度输出，并且用单步 checkout 代替 reset --hard。
+export GIT_PROGRESS_DELAY=99999 GIT_TERMINAL_PROMPT=0
 if [ -d /data/repo/.git ]; then
   echo "[$(date +%H:%M:%S)] try reuse /data/repo" | tee -a "$LOG"
-  if timeout 300 git -C /data/repo fetch --depth 1 origin main >>"$LOG" 2>&1 \
-     && timeout 120 git -C /data/repo reset --hard FETCH_HEAD >>"$LOG" 2>&1; then
-    rm -rf "$REPO" && cp -a /data/repo "$REPO" && repo_reuse=yes
+  git -C /data/repo config core.sparseCheckout false >>"$LOG" 2>&1 || true
+  git -C /data/repo config advice.detachedHead false >>"$LOG" 2>&1 || true
+  # 两段式：先只取对象（不动工作区），成功后单步切到 FETCH_HEAD
+  if timeout 300 git -C /data/repo fetch --depth 1 origin main >>"$LOG" 2>&1; then
+    echo "fetch ok -> checkout -f FETCH_HEAD" | tee -a "$LOG"
+    if timeout 300 git -C /data/repo checkout -f -q FETCH_HEAD >>"$LOG" 2>&1; then
+      rm -rf "$REPO"
+      if cp -a /data/repo "$REPO"; then
+        repo_reuse=yes
+        echo "repo_reuse=yes (copy ok)" | tee -a "$LOG"
+      else
+        echo "repo_reuse: cp -a failed (rc=$?)" | tee -a "$LOG"
+      fi
+    else
+      echo "reuse failed: checkout -f FETCH_HEAD rc=$?, fall back to clone" | tee -a "$LOG"
+    fi
   else
-    echo "reuse failed, fall back to clone" | tee -a "$LOG"
+    echo "reuse failed: fetch rc=$?, fall back to clone" | tee -a "$LOG"
+  fi
+  # cp -a 若被中断不报错（2>/dev/null || true 会吞掉），用文件数与可导入性兜底校验
+  if [ "$repo_reuse" = yes ]; then
+    need=$(git -C /data/repo ls-files | wc -l)
+    have=$(git -C "$REPO" ls-files 2>/dev/null | wc -l)
+    if [ "$need" -eq 0 ] || [ "$have" -ne "$need" ] || [ ! -f "$REPO/extern/rsl_rl/rsl_rl/env/vec_env.py" ]; then
+      echo "repo_reuse=yes but copy looks broken (tracked $have/$need, vec_env.py missing?), fall back to clone" | tee -a "$LOG"
+      repo_reuse=no
+      rm -rf "$REPO"
+    fi
   fi
 fi
 
@@ -79,8 +105,12 @@ if [ "$repo_reuse" = no ]; then
     fi
   fi
   [ "$ok" = yes ] || { echo "clone: reuse/retry/codeload all failed" | tee -a "$LOG"; exit 1; }
-  # 存回持久盘，供后续任务复用
-  rm -rf /data/repo && cp -a "$REPO" /data/repo 2>/dev/null || true
+  # 存回持久盘，供后续任务复用（中断会留下半截仓库，显式检查避免下次复用到坏副本）
+  rm -rf /data/repo && cp -a "$REPO" /data/repo
+  if [ "$?" -ne 0 ]; then
+    echo "WARN: 存回 /data/repo 失败，本次任务继续，但下次无法复用" | tee -a "$LOG"
+    rm -rf /data/repo
+  fi
 fi
 cd "$REPO" || exit 1
 
@@ -256,18 +286,29 @@ print("IMPORT CHAIN OK", flush=True)
 PY
 
 # ---------------------------------------------------------------------------
-# 9) 训练
+# 9) 训练：参数合法性预检 → smoke(max_iterations=1) → 长训(max_iterations=$ITERS)
 # ---------------------------------------------------------------------------
+# cfg/config.yaml 顶层无 sim 键（sim 是 cfg.task 下的子键），Go2.yaml 的
+# enableCameraSensors 本已为 False，所以训练命令不带任何 sim.* 覆盖。
+# 带 sim.no_camera=True 会被 Hydra 判成未知键直接退出。
+TRAIN_ARGS="task=Go2 headless=True num_envs=$ENVS"
+if [ "$(grep -c "sim\." <<< "$TRAIN_ARGS")" -ne 0 ]; then
+  echo "TRAIN_ARGS 里出现 sim.* 覆盖，config.yaml 顶层没有 sim 键，会触发 Hydra 报错: $TRAIN_ARGS" | tee -a "$LOG"
+  exit 1
+fi
+
 CKPT=/data/ckpt/$(date +%m%d_%H%M)
 mkdir -p "$CKPT"
 echo "=== envs=$ENVS iters=$ITERS jobs=$JOBS tb=$TENSORBOARD_LOGDIR ckpt=$CKPT ===" | tee -a "$LOG"
+echo "=== smoke: max_iterations=$SMOKE_ITERS, TRAIN_ARGS=$TRAIN_ARGS ===" | tee -a "$LOG"
 
-run 600 "$PY" train.py task=Go2 headless=True sim.no_camera=True num_envs=$ENVS max_iterations=$SMOKE_ITERS
+run 600 "$PY" train.py $TRAIN_ARGS max_iterations=$SMOKE_ITERS
 EVENTS=$(find "$TENSORBOARD_LOGDIR" -name "events.out.tfevents*" | head -3)
 echo "events: ${EVENTS:-NONE}" | tee -a "$LOG"
 [ -n "$EVENTS" ] || { echo "smoke 后没有 events 文件，停止（先修 logger）" | tee -a "$LOG"; exit 1; }
 
-run 7200 "$PY" train.py task=Go2 headless=True sim.no_camera=True num_envs=$ENVS max_iterations=$ITERS
+echo "=== long run: max_iterations=$ITERS, TRAIN_ARGS=$TRAIN_ARGS ===" | tee -a "$LOG"
+run 7200 "$PY" train.py $TRAIN_ARGS max_iterations=$ITERS
 
 # ---------------------------------------------------------------------------
 # 10) 归档：ckpt + TensorBoard 一并放 /data/runs_logs 便于下载
