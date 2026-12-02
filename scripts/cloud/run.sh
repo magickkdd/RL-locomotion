@@ -2,6 +2,7 @@
 # 云端一键训练（单文件，逻辑内嵌）。启动：bash /code/workspace/run.sh
 # 只有 /data 持久；token 只从 /data/secrets/gh_token 读，不写进本文件、不进仓库、不进 URL。
 # 可调：ENVS=64 / ITERS=3000(上限) / SMOKE_ITERS=1 / JOBS=8
+# MPC：MPC_THREADS=1(串行) / MPC_DECIMATION=2(50 Hz)
 # 早停：MIN_ITERS=200 / STOP_LEN=98(占 max_episode_length 的百分比) / STOP_PATIENCE=20
 set -uo pipefail
 
@@ -26,6 +27,13 @@ ENVS=${ENVS:-64}
 ITERS=${ITERS:-3000}
 SMOKE_ITERS=${SMOKE_ITERS:-1}
 export JOBS=${JOBS:-8}
+
+# MPC 并行：MPC_THREADS 个线程跑各 env 的 QP；MPC_DECIMATION 是每隔几个控制周期解一次 MPC
+# （2 = 50 Hz 默认，4 = 25 Hz）。两个都要 export 才能传进 python 子进程。
+# 默认 1/2 = 原始串行行为：线程池实测只有 1.00x（63% 时间在 GIL 内跑 numpy），
+# decimation=4 只省 9%，收益不足抵风险。代码保留，想试时改这两个值即可。
+export MPC_THREADS=${MPC_THREADS:-1}
+export MPC_DECIMATION=${MPC_DECIMATION:-2}
 
 # 早停：按 episode length 判定，参数走环境变量，不改训练算法与超参
 export MIN_ITERS=${MIN_ITERS:-200}
@@ -307,6 +315,7 @@ fi
 CKPT=/data/ckpt/$(date +%m%d_%H%M)
 mkdir -p "$CKPT"
 echo "=== envs=$ENVS iters=$ITERS jobs=$JOBS tb=$TENSORBOARD_LOGDIR ckpt=$CKPT ===" | tee -a "$LOG"
+echo "=== mpc: MPC_THREADS=$MPC_THREADS MPC_DECIMATION=$MPC_DECIMATION ===" | tee -a "$LOG"
 echo "=== early stop: MIN_ITERS=$MIN_ITERS STOP_LEN=$STOP_LEN(% of max_episode_length) STOP_PATIENCE=$STOP_PATIENCE ===" | tee -a "$LOG"
 echo "=== smoke: max_iterations=$SMOKE_ITERS, TRAIN_ARGS=$TRAIN_ARGS ===" | tee -a "$LOG"
 
